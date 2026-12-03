@@ -1,0 +1,1025 @@
+package ui
+
+import (
+	"context"
+	"fmt"
+	"image/color"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/app"
+	"fyne.io/fyne/v2/canvas"
+	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/driver/desktop"
+	"fyne.io/fyne/v2/layout"
+	"fyne.io/fyne/v2/widget"
+
+	"go-agents-go/internal/agent"
+	"go-agents-go/internal/agent/claudecode"
+	"go-agents-go/internal/secrets"
+	"go-agents-go/internal/store"
+	"go-agents-go/internal/ui/chat"
+	"go-agents-go/internal/ui/inspector"
+	"go-agents-go/internal/ui/settings"
+	"go-agents-go/internal/ui/sidebar"
+	uitheme "go-agents-go/internal/ui/theme"
+	"go-agents-go/internal/workspace"
+)
+
+// App manages the Fyne application, shared state, and one or more workspace windows.
+type App struct {
+	fyneApp  fyne.App
+	store    *store.Store
+	vault    *secrets.Vault
+	provider *claudecode.Provider
+
+	mu      sync.Mutex
+	windows []*workspaceWindow
+}
+
+// workspaceWindow represents either the main window (Global/Focus mode)
+// or a dedicated isolated project window ("Abrir em nova janela").
+type workspaceWindow struct {
+	app            *App
+	win            fyne.Window
+	isDedicated    bool
+	isolatedProjID string // non-empty for dedicated project windows
+	localChatID    string // used by dedicated windows
+
+	sidebar   *sidebar.Panel
+	chat      *chat.Panel
+	inspector *inspector.Panel
+
+	topBarBg     *canvas.Rectangle
+	projBadgeTxt *canvas.Text
+	statusTxt    *canvas.Text
+	exitFocusBtn *widget.Button
+	mainSplit    *container.Split
+	centerRight  *container.Split
+
+	sidebarVisible   bool
+	inspectorVisible bool
+
+	mu         sync.Mutex
+	cancelTurn context.CancelFunc
+}
+
+func New(st *store.Store, vault *secrets.Vault, prov *claudecode.Provider) *App {
+	fa := app.NewWithID("dev.goagentsgo.app")
+	a := &App{
+		fyneApp:  fa,
+		store:    st,
+		vault:    vault,
+		provider: prov,
+	}
+	a.applyTheme()
+	a.openWindow("")
+	go a.syncAllProjectSessions()
+	return a
+}
+
+func (a *App) syncAllProjectSessions() {
+	projects := append([]*store.Project(nil), a.store.Data.Projects...)
+	totalAdded := 0
+	synced := false
+	for _, p := range projects {
+		imported, err := claudecode.LoadProjectSessions(p.Path, 25)
+		if err != nil || len(imported) == 0 {
+			continue
+		}
+		synced = true
+		totalAdded += a.store.MergeImportedChats(p.ID, imported)
+	}
+	if synced {
+		_ = a.store.Save()
+		a.mu.Lock()
+		wins := append([]*workspaceWindow(nil), a.windows...)
+		a.mu.Unlock()
+		fyne.Do(func() {
+			for _, ww := range wins {
+				if totalAdded > 0 {
+					ww.inspector.AppendLog(fmt.Sprintf("OK %d sessão(ões) do Claude Code/VS Code importada(s).", totalAdded))
+				}
+				ww.syncAllViews()
+			}
+		})
+	}
+}
+
+func (a *App) Run() {
+	if len(a.windows) > 0 {
+		a.windows[0].win.ShowAndRun()
+	}
+}
+
+func (a *App) applyTheme() {
+	p := a.store.Data.Prefs
+	a.fyneApp.Settings().SetTheme(uitheme.New(uitheme.Options{
+		SurfacePalette: p.SurfacePalette,
+		Accent:         p.Accent,
+		IconColor:      p.IconColor,
+		FontSizePx:     p.FontSizePx,
+		CodeFontSizePx: p.CodeFontSizePx,
+	}))
+	a.mu.Lock()
+	wins := append([]*workspaceWindow(nil), a.windows...)
+	a.mu.Unlock()
+	for _, ww := range wins {
+		ww.refreshThemeAndStatus()
+	}
+}
+
+func (a *App) openWindow(isolatedProjID string) {
+	isDedicated := isolatedProjID != ""
+	title := "go-agents-go"
+	if isDedicated {
+		if p := a.store.FindProject(isolatedProjID); p != nil {
+			title = fmt.Sprintf("go-agents-go — %s", p.Name)
+		}
+	}
+
+	w := a.fyneApp.NewWindow(title)
+	if isDedicated {
+		w.Resize(fyne.NewSize(1240, 800))
+	} else {
+		w.Resize(fyne.NewSize(1420, 880))
+	}
+
+	ww := &workspaceWindow{
+		app:              a,
+		win:              w,
+		isDedicated:      isDedicated,
+		isolatedProjID:   isolatedProjID,
+		sidebarVisible:   a.store.Data.Prefs.SidebarVisible,
+		inspectorVisible: a.store.Data.Prefs.InspectorVisible,
+	}
+	if isDedicated {
+		if p := a.store.FindProject(isolatedProjID); p != nil && len(p.Chats) > 0 {
+			ww.localChatID = p.Chats[0].ID
+		}
+	}
+
+	ww.inspector = inspector.New(inspector.Callbacks{
+		OnRefresh:      ww.refreshWorkspaceAsync,
+		OnSelectFile:   ww.openFilePreview,
+		OnSaveFile:     ww.saveEditorFile,
+		OnOpenExternal: func() { ww.openExternalEditor("") },
+	})
+
+	ww.sidebar = sidebar.New(w, sidebar.Callbacks{
+		OnAddGroup:     ww.promptAddGroup,
+		OnRenameGroup:  ww.promptRenameGroup,
+		OnDeleteGroup:  ww.deleteGroup,
+		OnToggleGroup:  ww.toggleGroup,
+		OnAddProject:   ww.openFolderPicker,
+		OnToggleProj:   ww.toggleProject,
+		OnFocusProject: ww.focusProject,
+		OnExitFocus:    ww.exitFocus,
+		OnOpenWindow:   func(projID string) { a.openWindow(projID) },
+		OnOpenExternal: ww.openExternalEditor,
+		OnImportClaude: ww.syncProjectSessions,
+		OnRenameProj:   ww.promptRenameProject,
+		OnMoveProj:     ww.promptMoveProject,
+		OnRemoveProj:   ww.removeProject,
+		OnNewChat:      ww.createNewChat,
+		OnSelectChat:   ww.selectChat,
+		OnRenameChat:   ww.promptRenameChat,
+		OnDeleteChat:   ww.deleteChat,
+	})
+
+	ww.chat = chat.New(w, chat.Callbacks{
+		OnSend:     ww.sendPrompt,
+		OnStop:     ww.stopCurrentTurn,
+		OnOpenFile: ww.openFileFromChat,
+	})
+	ww.chat.SetDefaultModel(a.store.Data.Prefs.DefaultModel)
+
+	ww.buildLayout()
+
+	// Ctrl+S saves the active file in the lightweight editor.
+	w.Canvas().AddShortcut(&desktop.CustomShortcut{
+		KeyName:  fyne.KeyS,
+		Modifier: fyne.KeyModifierShortcutDefault,
+	}, func(_ fyne.Shortcut) {
+		ww.inspector.SaveCurrentFile()
+	})
+
+	w.SetOnClosed(func() {
+		ww.stopCurrentTurn()
+		a.mu.Lock()
+		out := a.windows[:0]
+		for _, item := range a.windows {
+			if item != ww {
+				out = append(out, item)
+			}
+		}
+		a.windows = out
+		a.mu.Unlock()
+	})
+
+	a.mu.Lock()
+	a.windows = append(a.windows, ww)
+	a.mu.Unlock()
+
+	ww.syncAllViews()
+	if isDedicated {
+		w.Show()
+	}
+}
+
+func (ww *workspaceWindow) buildLayout() {
+	prefs := &ww.app.store.Data.Prefs
+
+	brandTxt := canvas.NewText("go-agents-go", uitheme.Text)
+	brandTxt.TextSize = 14
+	brandTxt.TextStyle = fyne.TextStyle{Bold: true}
+
+	ww.projBadgeTxt = canvas.NewText("Sem projeto", uitheme.Cyan)
+	ww.projBadgeTxt.TextSize = 11.5
+	ww.projBadgeTxt.TextStyle = fyne.TextStyle{Bold: true}
+	projBadge := makeBadge(uitheme.Card, container.NewHBox(widget.NewIcon(uitheme.IconGitBranch), ww.projBadgeTxt))
+
+	ww.exitFocusBtn = widget.NewButtonWithIcon("Todos os projetos", uitheme.IconArrowLeft, ww.exitFocus)
+	ww.exitFocusBtn.Importance = widget.LowImportance
+	ww.exitFocusBtn.Hide()
+
+	openExtBtn := widget.NewButtonWithIcon("", uitheme.IconExternalLink, func() {
+		ww.openExternalEditor("")
+	})
+	openExtBtn.Importance = widget.LowImportance
+
+	ww.statusTxt = canvas.NewText("", uitheme.Green)
+	ww.statusTxt.TextSize = 11.5
+	ww.statusTxt.TextStyle = fyne.TextStyle{Bold: true}
+
+	settingsBtn := widget.NewButtonWithIcon("", uitheme.IconSettings, func() {
+		settings.Show(ww.win, ww.app.store, ww.app.vault, ww.app.provider, func() {
+			ww.app.applyTheme()
+			ww.chat.SetDefaultModel(ww.app.store.Data.Prefs.DefaultModel)
+		})
+	})
+	settingsBtn.Importance = widget.LowImportance
+
+	ww.centerRight = container.NewHSplit(ww.chat.CanvasObject(), ww.inspector.CanvasObject())
+	ww.centerRight.Offset = prefs.RightSplitOffset
+	if !ww.inspectorVisible {
+		ww.centerRight.Trailing.Hide()
+		ww.centerRight.Offset = 1.0
+	}
+
+	ww.mainSplit = container.NewHSplit(ww.sidebar.CanvasObject(), ww.centerRight)
+	ww.mainSplit.Offset = prefs.MainSplitOffset
+	if !ww.sidebarVisible {
+		ww.mainSplit.Leading.Hide()
+		ww.mainSplit.Offset = 0.0
+	}
+
+	toggleLeftBtn := widget.NewButtonWithIcon("", uitheme.IconPanelLeft, func() {
+		ww.sidebarVisible = !ww.sidebarVisible
+		prefs.SidebarVisible = ww.sidebarVisible
+		if ww.sidebarVisible {
+			ww.mainSplit.Leading.Show()
+			ww.mainSplit.Offset = prefs.MainSplitOffset
+		} else {
+			if ww.mainSplit.Offset > 0.08 {
+				prefs.MainSplitOffset = ww.mainSplit.Offset
+			}
+			ww.mainSplit.Leading.Hide()
+			ww.mainSplit.Offset = 0.0
+		}
+		_ = ww.app.store.Save()
+		ww.mainSplit.Refresh()
+	})
+	toggleLeftBtn.Importance = widget.LowImportance
+
+	toggleRightBtn := widget.NewButtonWithIcon("", uitheme.IconPanelRight, func() {
+		ww.inspectorVisible = !ww.inspectorVisible
+		prefs.InspectorVisible = ww.inspectorVisible
+		if ww.inspectorVisible {
+			ww.centerRight.Trailing.Show()
+			ww.centerRight.Offset = prefs.RightSplitOffset
+		} else {
+			if ww.centerRight.Offset < 0.92 {
+				prefs.RightSplitOffset = ww.centerRight.Offset
+			}
+			ww.centerRight.Trailing.Hide()
+			ww.centerRight.Offset = 1.0
+		}
+		_ = ww.app.store.Save()
+		ww.centerRight.Refresh()
+	})
+	toggleRightBtn.Importance = widget.LowImportance
+
+	layoutChatBtn := widget.NewButton("Chat", func() {
+		ww.applyLayoutPreset("chat")
+	})
+	layoutChatBtn.Importance = widget.LowImportance
+
+	layoutSplitBtn := widget.NewButton("Dividido", func() {
+		ww.applyLayoutPreset("split")
+	})
+	layoutSplitBtn.Importance = widget.LowImportance
+
+	layoutCodeBtn := widget.NewButton("Código", func() {
+		ww.applyLayoutPreset("code")
+	})
+	layoutCodeBtn.Importance = widget.LowImportance
+
+	ww.topBarBg = canvas.NewRectangle(uitheme.Surface)
+	topBar := container.NewStack(
+		ww.topBarBg,
+		container.NewPadded(container.NewHBox(
+			toggleLeftBtn,
+			widget.NewIcon(uitheme.IconSparkles),
+			brandTxt,
+			projBadge,
+			ww.exitFocusBtn,
+			openExtBtn,
+			layout.NewSpacer(),
+			layoutChatBtn,
+			layoutSplitBtn,
+			layoutCodeBtn,
+			layout.NewSpacer(),
+			ww.statusTxt,
+			settingsBtn,
+			toggleRightBtn,
+		)),
+	)
+
+	ww.win.SetContent(container.NewBorder(topBar, nil, nil, nil, ww.mainSplit))
+	ww.resetStatusBadge()
+}
+
+func makeBadge(bg color.Color, content fyne.CanvasObject) fyne.CanvasObject {
+	rect := canvas.NewRectangle(bg)
+	rect.CornerRadius = 8
+	rect.StrokeColor = uitheme.Border
+	rect.StrokeWidth = 1
+	return container.NewStack(rect, container.NewPadded(content))
+}
+
+func (ww *workspaceWindow) activeContext() (*store.Project, *store.Chat) {
+	if ww.isDedicated {
+		p := ww.app.store.FindProject(ww.isolatedProjID)
+		if p == nil {
+			return nil, nil
+		}
+		if c := ww.app.store.FindChat(p.ID, ww.localChatID); c != nil {
+			return p, c
+		}
+		if len(p.Chats) > 0 {
+			ww.localChatID = p.Chats[0].ID
+			return p, p.Chats[0]
+		}
+		return p, nil
+	}
+	return ww.app.store.Active()
+}
+
+func (ww *workspaceWindow) focusedProjectID() string {
+	if ww.isDedicated {
+		return ww.isolatedProjID
+	}
+	return ww.app.store.Data.Prefs.FocusedProjectID
+}
+
+func (ww *workspaceWindow) refreshThemeAndStatus() {
+	ww.topBarBg.FillColor = uitheme.Surface
+	ww.topBarBg.Refresh()
+	ww.projBadgeTxt.Color = uitheme.Cyan
+	ww.projBadgeTxt.Refresh()
+	ww.sidebar.RefreshTheme()
+	ww.inspector.RefreshTheme()
+	ww.resetStatusBadge()
+	ww.syncAllViews()
+}
+
+func (ww *workspaceWindow) syncAllViews() {
+	proj, ch := ww.activeContext()
+	activeProjID, activeChatID := "", ""
+	if proj != nil {
+		activeProjID = proj.ID
+	}
+	if ch != nil {
+		activeChatID = ch.ID
+	}
+
+	focusedID := ww.focusedProjectID()
+	if !ww.isDedicated && focusedID != "" {
+		ww.exitFocusBtn.Show()
+	} else {
+		ww.exitFocusBtn.Hide()
+	}
+
+	ww.sidebar.RenderTree(ww.app.store.Data.Groups, ww.app.store.Data.Projects, activeProjID, activeChatID, focusedID, ww.isDedicated)
+	ww.chat.RenderChat(proj, ch)
+	ww.updateSessionMetrics(ch)
+	ww.refreshWorkspaceAsync()
+}
+
+func (ww *workspaceWindow) updateSessionMetrics(ch *store.Chat) {
+	if ch == nil {
+		ww.inspector.SetMetrics(0, 0, 0, 0, 0)
+		return
+	}
+	var tools, inTok, outTok int
+	var cost float64
+	var dur int64
+	for _, m := range ch.Messages {
+		tools += len(m.ToolCalls)
+		inTok += m.TokensIn
+		outTok += m.TokensOut
+		cost += m.CostUSD
+		dur += m.DurationMs
+	}
+	ww.inspector.SetMetrics(tools, inTok, outTok, cost, dur)
+}
+
+func (ww *workspaceWindow) refreshWorkspaceAsync() {
+	proj, _ := ww.activeContext()
+	if proj == nil {
+		ww.projBadgeTxt.Text = "Sem projeto"
+		ww.projBadgeTxt.Refresh()
+		ww.inspector.SetFiles(nil)
+		ww.inspector.SetDiff(nil, 0)
+		return
+	}
+
+	dir := proj.Path
+	name := proj.Name
+	go func() {
+		branch := workspace.GitBranch(dir)
+		files := workspace.ListFiles(dir, 300)
+		diffLines, diffFiles := workspace.GitDiff(dir)
+
+		fyne.Do(func() {
+			if branch != "" {
+				ww.projBadgeTxt.Text = fmt.Sprintf("%s  •  %s", name, branch)
+			} else {
+				ww.projBadgeTxt.Text = name
+			}
+			ww.projBadgeTxt.Refresh()
+			ww.inspector.SetFiles(files)
+			ww.inspector.SetDiff(diffLines, diffFiles)
+		})
+	}()
+}
+
+func showFormModal(win fyne.Window, title, confirm, cancel string, items []*widget.FormItem, onConfirm func(bool)) {
+	d := dialog.NewForm(title, confirm, cancel, items, onConfirm, win)
+	d.Resize(fyne.NewSize(460, 200))
+	d.Show()
+}
+
+// --- Group / Project / Chat Actions ---
+
+func (ww *workspaceWindow) promptAddGroup() {
+	entry := widget.NewEntry()
+	entry.SetPlaceHolder("Ex: Cliente X, Pessoal, Infra...")
+	showFormModal(ww.win, "Novo Grupo de Projetos", "Criar", "Cancelar", []*widget.FormItem{
+		widget.NewFormItem("Nome do Grupo", entry),
+	}, func(ok bool) {
+		if !ok || strings.TrimSpace(entry.Text) == "" {
+			return
+		}
+		ww.app.store.AddGroup(entry.Text)
+		_ = ww.app.store.Save()
+		ww.syncAllViews()
+	})
+}
+
+func (ww *workspaceWindow) promptRenameGroup(groupID string) {
+	var cur string
+	for _, g := range ww.app.store.Data.Groups {
+		if g.ID == groupID {
+			cur = g.Name
+			break
+		}
+	}
+	entry := widget.NewEntry()
+	entry.SetText(cur)
+	showFormModal(ww.win, "Renomear Grupo", "Salvar", "Cancelar", []*widget.FormItem{
+		widget.NewFormItem("Nome", entry),
+	}, func(ok bool) {
+		if !ok {
+			return
+		}
+		ww.app.store.RenameGroup(groupID, entry.Text)
+		_ = ww.app.store.Save()
+		ww.syncAllViews()
+	})
+}
+
+func (ww *workspaceWindow) deleteGroup(groupID string) {
+	dialog.ShowConfirm("Excluir grupo?", "Os projetos dentro dele serão movidos para \"Sem grupo\" e nenhum arquivo será apagado.", func(ok bool) {
+		if !ok {
+			return
+		}
+		ww.app.store.DeleteGroup(groupID)
+		_ = ww.app.store.Save()
+		ww.syncAllViews()
+	}, ww.win)
+}
+
+func (ww *workspaceWindow) toggleGroup(groupID string) {
+	ww.app.store.ToggleGroup(groupID)
+	_ = ww.app.store.Save()
+	ww.syncAllViews()
+}
+
+func (ww *workspaceWindow) openFolderPicker(groupID string) {
+	d := dialog.NewFolderOpen(func(uri fyne.ListableURI, err error) {
+		if err != nil || uri == nil {
+			return
+		}
+		path := uri.Path()
+		if _, statErr := os.Stat(path); statErr != nil {
+			return
+		}
+		p := ww.app.store.AddProject(path, groupID)
+		_ = ww.app.store.Save()
+		ww.inspector.AppendLog(fmt.Sprintf("OK projeto adicionado: %s (%s)", p.Name, p.Path))
+		ww.syncAllViews()
+		ww.syncProjectSessions(p.ID)
+	}, ww.win)
+	d.Resize(fyne.NewSize(820, 560))
+	d.Show()
+}
+
+func (ww *workspaceWindow) syncProjectSessions(projID string) {
+	p := ww.app.store.FindProject(projID)
+	if p == nil {
+		return
+	}
+	dir := p.Path
+	name := p.Name
+	go func() {
+		imported, err := claudecode.LoadProjectSessions(dir, 25)
+		if err != nil {
+			fyne.Do(func() {
+				ww.inspector.AppendLog(fmt.Sprintf("ERR importar sessões de %s: %v", name, err))
+			})
+			return
+		}
+		added := ww.app.store.MergeImportedChats(projID, imported)
+		_ = ww.app.store.Save()
+		fyne.Do(func() {
+			if added > 0 {
+				ww.inspector.AppendLog(fmt.Sprintf("OK %d sessão(ões) importada(s) do Claude Code/VS Code em %s.", added, name))
+			} else if len(imported) > 0 {
+				ww.inspector.AppendLog(fmt.Sprintf("OK sessões de %s já estão sincronizadas (%d).", name, len(imported)))
+			} else {
+				ww.inspector.AppendLog(fmt.Sprintf("Nenhuma sessão anterior do Claude encontrada para %s.", name))
+			}
+			ww.syncAllViews()
+		})
+	}()
+}
+
+func (ww *workspaceWindow) toggleProject(projID string) {
+	p := ww.app.store.FindProject(projID)
+	if p == nil {
+		return
+	}
+	p.Expanded = !p.Expanded
+	_ = ww.app.store.Save()
+	ww.syncAllViews()
+}
+
+func (ww *workspaceWindow) focusProject(projID string) {
+	p := ww.app.store.FindProject(projID)
+	if p == nil {
+		return
+	}
+	ww.app.store.Data.Prefs.FocusedProjectID = projID
+	ww.app.store.Data.ActiveProjID = projID
+	if len(p.Chats) > 0 {
+		ww.app.store.Data.ActiveChatID = p.Chats[0].ID
+	}
+	_ = ww.app.store.Save()
+	ww.syncAllViews()
+}
+
+func (ww *workspaceWindow) exitFocus() {
+	ww.app.store.Data.Prefs.FocusedProjectID = ""
+	_ = ww.app.store.Save()
+	ww.syncAllViews()
+}
+
+func (ww *workspaceWindow) openExternalEditor(projID string) {
+	var p *store.Project
+	if projID != "" {
+		p = ww.app.store.FindProject(projID)
+	} else {
+		p, _ = ww.activeContext()
+	}
+	if p == nil {
+		return
+	}
+	ed := ww.app.store.Data.Prefs.ExternalEditor
+	if err := workspace.OpenExternalEditor(ed, p.Path); err != nil {
+		ww.inspector.AppendLog(fmt.Sprintf("ERR abrir editor %q: %v", ed, err))
+		dialog.ShowError(err, ww.win)
+		return
+	}
+	ww.inspector.AppendLog(fmt.Sprintf("OK aberto em %s: %s", ed, p.Path))
+}
+
+func (ww *workspaceWindow) promptRenameProject(projID string) {
+	p := ww.app.store.FindProject(projID)
+	if p == nil {
+		return
+	}
+	entry := widget.NewEntry()
+	entry.SetText(p.Name)
+	showFormModal(ww.win, "Renomear Projeto", "Salvar", "Cancelar", []*widget.FormItem{
+		widget.NewFormItem("Nome amigável", entry),
+	}, func(ok bool) {
+		if !ok {
+			return
+		}
+		ww.app.store.RenameProject(projID, entry.Text)
+		_ = ww.app.store.Save()
+		ww.syncAllViews()
+	})
+}
+
+func (ww *workspaceWindow) promptMoveProject(projID string) {
+	p := ww.app.store.FindProject(projID)
+	if p == nil {
+		return
+	}
+	labels := []string{"Sem grupo"}
+	idByLabel := map[string]string{"Sem grupo": ""}
+	selected := "Sem grupo"
+	for _, g := range ww.app.store.Data.Groups {
+		labels = append(labels, g.Name)
+		idByLabel[g.Name] = g.ID
+		if g.ID == p.GroupID {
+			selected = g.Name
+		}
+	}
+	sel := widget.NewSelect(labels, nil)
+	sel.SetSelected(selected)
+	showFormModal(ww.win, "Mover Projeto para Grupo", "Mover", "Cancelar", []*widget.FormItem{
+		widget.NewFormItem("Grupo", sel),
+	}, func(ok bool) {
+		if !ok {
+			return
+		}
+		ww.app.store.MoveProjectToGroup(projID, idByLabel[sel.Selected])
+		_ = ww.app.store.Save()
+		ww.syncAllViews()
+	})
+}
+
+func (ww *workspaceWindow) removeProject(projID string) {
+	p := ww.app.store.FindProject(projID)
+	if p == nil {
+		return
+	}
+	dialog.ShowConfirm("Remover projeto da lista?", fmt.Sprintf("Remover %q da barra lateral? Os arquivos no disco não serão alterados.", p.Name), func(ok bool) {
+		if !ok {
+			return
+		}
+		ww.app.store.RemoveProject(projID)
+		_ = ww.app.store.Save()
+		ww.syncAllViews()
+	}, ww.win)
+}
+
+func (ww *workspaceWindow) createNewChat(projID string) {
+	c := ww.app.store.NewChat(projID, "Novo chat")
+	if ww.isDedicated && c != nil {
+		ww.localChatID = c.ID
+	}
+	_ = ww.app.store.Save()
+	ww.syncAllViews()
+}
+
+func (ww *workspaceWindow) selectChat(projID, chatID string) {
+	if ww.isDedicated {
+		ww.localChatID = chatID
+	} else {
+		ww.app.store.Data.ActiveProjID = projID
+		ww.app.store.Data.ActiveChatID = chatID
+		_ = ww.app.store.Save()
+	}
+	ww.syncAllViews()
+}
+
+func (ww *workspaceWindow) promptRenameChat(projID, chatID string) {
+	c := ww.app.store.FindChat(projID, chatID)
+	if c == nil {
+		return
+	}
+	entry := widget.NewEntry()
+	entry.SetText(c.Title)
+	showFormModal(ww.win, "Renomear Chat", "Salvar", "Cancelar", []*widget.FormItem{
+		widget.NewFormItem("Título", entry),
+	}, func(ok bool) {
+		if !ok {
+			return
+		}
+		ww.app.store.RenameChat(projID, chatID, entry.Text)
+		_ = ww.app.store.Save()
+		ww.syncAllViews()
+	})
+}
+
+func (ww *workspaceWindow) deleteChat(projID, chatID string) {
+	ww.app.store.DeleteChat(projID, chatID)
+	_ = ww.app.store.Save()
+	ww.syncAllViews()
+}
+
+func (ww *workspaceWindow) applyLayoutPreset(mode string) {
+	prefs := &ww.app.store.Data.Prefs
+	switch mode {
+	case "chat":
+		ww.sidebarVisible = true
+		ww.inspectorVisible = false
+		ww.mainSplit.Leading.Show()
+		ww.mainSplit.Offset = 0.20
+		ww.centerRight.Trailing.Hide()
+		ww.centerRight.Offset = 1.0
+	case "code":
+		ww.sidebarVisible = false
+		ww.inspectorVisible = true
+		ww.mainSplit.Leading.Hide()
+		ww.mainSplit.Offset = 0.0
+		ww.centerRight.Trailing.Show()
+		ww.centerRight.Offset = 0.36
+	default: // "split"
+		ww.sidebarVisible = true
+		ww.inspectorVisible = true
+		ww.mainSplit.Leading.Show()
+		ww.mainSplit.Offset = 0.19
+		ww.centerRight.Trailing.Show()
+		ww.centerRight.Offset = 0.52
+	}
+	prefs.SidebarVisible = ww.sidebarVisible
+	prefs.InspectorVisible = ww.inspectorVisible
+	if ww.sidebarVisible && ww.mainSplit.Offset > 0.05 {
+		prefs.MainSplitOffset = ww.mainSplit.Offset
+	}
+	if ww.inspectorVisible && ww.centerRight.Offset < 0.95 {
+		prefs.RightSplitOffset = ww.centerRight.Offset
+	}
+	_ = ww.app.store.Save()
+	ww.mainSplit.Refresh()
+	ww.centerRight.Refresh()
+}
+
+func (ww *workspaceWindow) openFileFromChat(relPath string) {
+	if !ww.inspectorVisible || ww.centerRight.Offset > 0.55 {
+		ww.applyLayoutPreset("code")
+	}
+	ww.openFilePreview(relPath)
+}
+
+func (ww *workspaceWindow) openFilePreview(relPath string) {
+	proj, _ := ww.activeContext()
+	if proj == nil {
+		return
+	}
+	dir := proj.Path
+	go func() {
+		content, err := workspace.ReadFile(dir, relPath)
+		if err != nil {
+			content = fmt.Sprintf("Erro ao ler arquivo: %v", err)
+		}
+		fyne.Do(func() {
+			ww.inspector.SetFile(relPath, content)
+		})
+	}()
+}
+
+func (ww *workspaceWindow) saveEditorFile(relPath, content string) error {
+	proj, _ := ww.activeContext()
+	if proj == nil {
+		return fmt.Errorf("nenhum projeto ativo")
+	}
+	if err := workspace.WriteFile(proj.Path, relPath, content); err != nil {
+		return err
+	}
+	ww.refreshWorkspaceAsync()
+	return nil
+}
+
+// --- Claude Code Execution & Streaming ---
+
+func (ww *workspaceWindow) stopCurrentTurn() {
+	ww.mu.Lock()
+	cancel := ww.cancelTurn
+	ww.cancelTurn = nil
+	ww.mu.Unlock()
+	if cancel != nil {
+		cancel()
+		ww.inspector.AppendLog("ERR execução cancelada (árvore de processos encerrada).")
+	}
+}
+
+func (ww *workspaceWindow) sendPrompt(prompt, mode, model string, images []string) {
+	proj, ch := ww.activeContext()
+	if proj == nil || ch == nil {
+		return
+	}
+
+	if len(ch.Messages) == 0 || ch.Title == "Novo chat" {
+		title := strings.TrimSpace(strings.ReplaceAll(prompt, "\n", " "))
+		if len(title) > 34 {
+			title = title[:34] + "…"
+		}
+		ch.Title = title
+	}
+	ch.Mode = mode
+	ch.Model = model
+	ch.UpdatedAt = time.Now()
+	ch.Messages = append(ch.Messages, store.Message{
+		ID:        fmt.Sprintf("u-%d", time.Now().UnixNano()),
+		Role:      "user",
+		Text:      prompt,
+		Images:    images,
+		CreatedAt: time.Now(),
+	})
+	_ = ww.app.store.Save()
+
+	ww.sidebar.RenderTree(ww.app.store.Data.Groups, ww.app.store.Data.Projects, proj.ID, ch.ID, ww.focusedProjectID(), ww.isDedicated)
+	ww.chat.BeginLiveTurn(prompt, images)
+	ww.chat.SetStreaming(true)
+	ww.statusTxt.Text = "● Streaming..."
+	ww.statusTxt.Color = uitheme.Amber
+	ww.statusTxt.Refresh()
+
+	// Build final CLI prompt including attached file/image paths so Claude Code reads them.
+	cliPrompt := prompt
+	if len(images) > 0 {
+		var attRefs strings.Builder
+		attRefs.WriteString("Arquivos/imagens anexados pelo usuário (leia e analise com a ferramenta Read antes de responder):\n")
+		for _, att := range images {
+			attRefs.WriteString("- " + att + "\n")
+		}
+		attRefs.WriteString("\n")
+		cliPrompt = attRefs.String() + prompt
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	ww.mu.Lock()
+	ww.cancelTurn = cancel
+	ww.mu.Unlock()
+
+	ww.inspector.AppendLog(fmt.Sprintf("$ claude -p %q (dir=%s, mode=%s, imgs=%d)", prompt, proj.Name, mode, len(images)))
+
+	go func() {
+		defer func() {
+			cancel()
+			ww.mu.Lock()
+			ww.cancelTurn = nil
+			ww.mu.Unlock()
+		}()
+
+		evCh, err := ww.app.provider.Send(ctx, cliPrompt, agent.SendOptions{
+			WorkDir:   proj.Path,
+			SessionID: ch.SessionID,
+			Model:     model,
+			Mode:      mode,
+		})
+		if err != nil {
+			errText := fmt.Sprintf("**Erro ao executar %s:**\n\n%s", ww.app.provider.Name(), err.Error())
+			ch.Messages = append(ch.Messages, store.Message{
+				ID:        fmt.Sprintf("a-%d", time.Now().UnixNano()),
+				Role:      "assistant",
+				Text:      errText,
+				CreatedAt: time.Now(),
+			})
+			_ = ww.app.store.Save()
+			fyne.Do(func() {
+				ww.chat.UpdateLiveText(errText)
+				ww.chat.SetStreaming(false)
+				ww.inspector.AppendLog("ERR " + err.Error())
+				ww.resetStatusBadge()
+			})
+			return
+		}
+
+		assistantMsg := store.Message{
+			ID:        fmt.Sprintf("a-%d", time.Now().UnixNano()),
+			Role:      "assistant",
+			CreatedAt: time.Now(),
+		}
+
+		for ev := range evCh {
+			if ev.SessionID != "" {
+				ch.SessionID = ev.SessionID
+			}
+			switch ev.Kind {
+			case agent.EventInit:
+				fyne.Do(func() {
+					ww.inspector.AppendLog("OK sessão conectada: " + ev.SessionID)
+				})
+			case agent.EventThinking:
+				if assistantMsg.Thinking != "" {
+					assistantMsg.Thinking += "\n"
+				}
+				assistantMsg.Thinking += ev.Text
+				snap := assistantMsg.Thinking
+				fyne.Do(func() {
+					ww.chat.UpdateLiveThinking(snap)
+				})
+			case agent.EventToolCall:
+				tc := store.ToolCallRecord{
+					ID:    ev.ToolID,
+					Name:  ev.ToolName,
+					Input: ev.ToolInput,
+				}
+				assistantMsg.ToolCalls = append(assistantMsg.ToolCalls, tc)
+				fyne.Do(func() {
+					ww.chat.AddLiveToolCall(tc)
+					ww.inspector.AppendLog(fmt.Sprintf("TOOL %s %s", tc.Name, tc.Input))
+				})
+			case agent.EventToolResult:
+				for i := range assistantMsg.ToolCalls {
+					if assistantMsg.ToolCalls[i].ID == ev.ToolID {
+						assistantMsg.ToolCalls[i].Output = ev.Text
+						break
+					}
+				}
+			case agent.EventText:
+				if assistantMsg.Text != "" {
+					assistantMsg.Text += "\n"
+				}
+				assistantMsg.Text += ev.Text
+				snap := assistantMsg.Text
+				fyne.Do(func() {
+					ww.chat.UpdateLiveText(snap)
+				})
+			case agent.EventResult:
+				assistantMsg.CostUSD = ev.CostUSD
+				assistantMsg.TokensIn = ev.TokensIn
+				assistantMsg.TokensOut = ev.TokensOut
+				assistantMsg.DurationMs = ev.DurationMs
+				if assistantMsg.Text == "" && ev.Text != "" {
+					assistantMsg.Text = ev.Text
+				}
+				footer := fmt.Sprintf("$%.4f  •  %d in / %d out  •  %.1fs", ev.CostUSD, ev.TokensIn, ev.TokensOut, float64(ev.DurationMs)/1000.0)
+				fyne.Do(func() {
+					if assistantMsg.Text != "" {
+						ww.chat.UpdateLiveText(assistantMsg.Text)
+					}
+					ww.chat.SetLiveFooter(footer)
+					ww.chat.SetMeta(footer)
+					ww.inspector.AppendLog("OK concluído (" + footer + ")")
+				})
+			case agent.EventError:
+				if ev.Err != nil {
+					if assistantMsg.Text != "" {
+						assistantMsg.Text += "\n\n"
+					}
+					assistantMsg.Text += "**Erro:** " + ev.Err.Error()
+					snap := assistantMsg.Text
+					errStr := ev.Err.Error()
+					fyne.Do(func() {
+						ww.chat.UpdateLiveText(snap)
+						ww.inspector.AppendLog("ERR " + errStr)
+					})
+				}
+			}
+		}
+
+		ch.Messages = append(ch.Messages, assistantMsg)
+		ch.UpdatedAt = time.Now()
+		_ = ww.app.store.Save()
+
+		fyne.Do(func() {
+			ww.chat.UpdateLiveFileLinks(assistantMsg.Text, assistantMsg.ToolCalls)
+			ww.chat.SetStreaming(false)
+			ww.resetStatusBadge()
+			ww.updateSessionMetrics(ch)
+			ww.refreshWorkspaceAsync()
+		})
+	}()
+}
+
+func (ww *workspaceWindow) resetStatusBadge() {
+	if _, ok := ww.app.provider.Available(); !ok {
+		ww.statusTxt.Text = "● Claude Code (CLI ausente)"
+		ww.statusTxt.Color = uitheme.Amber
+		ww.statusTxt.Refresh()
+		return
+	}
+	auth := ww.app.provider.AuthStatus()
+	switch auth {
+	case claudecode.AuthAccount, claudecode.AuthAPIKey:
+		ww.statusTxt.Text = "● Claude Code"
+		ww.statusTxt.Color = uitheme.Green
+	default:
+		ww.statusTxt.Text = "● Claude Code (Não autenticado)"
+		ww.statusTxt.Color = uitheme.Amber
+	}
+	ww.statusTxt.Refresh()
+}

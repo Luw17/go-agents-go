@@ -1,0 +1,150 @@
+package claudecode
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+
+	"go-agents-go/internal/agent"
+	"go-agents-go/internal/secrets"
+)
+
+// Provider integrates with the local Claude Code CLI (`claude`) on Linux and Windows.
+type Provider struct {
+	mu           sync.RWMutex
+	customBinary string
+	vault        *secrets.Vault
+}
+
+// New creates a Claude Code provider with optional custom binary path and secure vault.
+func New(customBinary string, vault *secrets.Vault) *Provider {
+	return &Provider{
+		customBinary: customBinary,
+		vault:        vault,
+	}
+}
+
+func (p *Provider) SetCustomBinary(path string) {
+	p.mu.Lock()
+	p.customBinary = strings.TrimSpace(path)
+	p.mu.Unlock()
+}
+
+func (p *Provider) Name() string {
+	return "Claude Code"
+}
+
+// Available checks whether the `claude` CLI is installed and reachable.
+func (p *Provider) Available() (string, bool) {
+	p.mu.RLock()
+	custom := p.customBinary
+	p.mu.RUnlock()
+	return DetectBinary(custom)
+}
+
+// AuthStatus returns the current authentication state.
+func (p *Provider) AuthStatus() AuthKind {
+	bin, _ := p.Available()
+	return CheckAuth(bin, p.vault)
+}
+
+// Send executes a single turn against `claude -p --output-format stream-json --verbose`
+// and streams normalized events over the returned channel.
+func (p *Provider) Send(ctx context.Context, prompt string, opts agent.SendOptions) (<-chan agent.Event, error) {
+	binPath, ok := p.Available()
+	if !ok {
+		return nil, fmt.Errorf("CLI do Claude Code não encontrado. Instale (`npm i -g @anthropic-ai/claude-code`) ou configure o caminho em Configurações")
+	}
+
+	args := []string{
+		"-p", prompt,
+		"--output-format", "stream-json",
+		"--verbose",
+	}
+	if opts.SessionID != "" {
+		args = append(args, "--resume", opts.SessionID)
+	}
+	if opts.Model != "" {
+		args = append(args, "--model", opts.Model)
+	}
+	if opts.Mode != "" && opts.Mode != "default" {
+		args = append(args, "--permission-mode", opts.Mode)
+	}
+
+	cmd := exec.Command(binPath, args...)
+	configureCmd(cmd)
+	if opts.WorkDir != "" {
+		cmd.Dir = opts.WorkDir
+	}
+
+	// Inject API key from secure vault ONLY into subprocess environment (never logged).
+	if p.vault != nil {
+		if apiKey, err := p.vault.GetAPIKey(); err == nil && apiKey != "" {
+			cmd.Env = append(os.Environ(), "ANTHROPIC_API_KEY="+apiKey)
+		}
+	}
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, fmt.Errorf("stdout pipe: %w", err)
+	}
+	var stderrBuf bytes.Buffer
+	cmd.Stderr = &stderrBuf
+
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("iniciar claude: %w", err)
+	}
+
+	// Watch context cancellation and terminate the entire process tree cleanly
+	// so no child node/test processes are ever orphaned.
+	doneWatch := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			killProcessTree(cmd)
+		case <-doneWatch:
+		}
+	}()
+
+	out := make(chan agent.Event, 64)
+	go func() {
+		defer close(out)
+		defer close(doneWatch)
+
+		scanner := bufio.NewScanner(stdout)
+		scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+
+		for scanner.Scan() {
+			events, parseErr := ParseStreamLine(scanner.Bytes())
+			if parseErr != nil {
+				continue
+			}
+			for _, ev := range events {
+				select {
+				case out <- ev:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+
+		waitErr := cmd.Wait()
+		if waitErr != nil && ctx.Err() == nil {
+			errMsg := strings.TrimSpace(stderrBuf.String())
+			if errMsg == "" {
+				errMsg = waitErr.Error()
+			}
+			out <- agent.Event{
+				Kind: agent.EventError,
+				Err:  fmt.Errorf("%s", errMsg),
+			}
+		}
+	}()
+
+	return out, nil
+}
