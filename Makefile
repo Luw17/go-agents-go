@@ -19,7 +19,7 @@ install: build
 	install -m 644 assets/brand/gag-app-icon.png $(PREFIX_ICONS)/512x512/apps/$(APP_NAME).png
 	install -m 644 assets/brand/gag-app-icon-256.png $(PREFIX_ICONS)/256x256/apps/$(APP_NAME).png
 	install -m 644 assets/brand/gag-app-icon.svg $(PREFIX_ICONS)/scalable/apps/$(APP_NAME).svg
-	sed "s|^Exec=.*|Exec=$(PREFIX_BIN)/$(APP_NAME)|" assets/packaging/$(APP_NAME).desktop > $(PREFIX_APPS)/$(APP_NAME).desktop
+	sed -e "s|^Exec=.*|Exec=$(PREFIX_BIN)/$(APP_NAME)|" -e "s|^Icon=.*|Icon=$(PREFIX_ICONS)/512x512/apps/$(APP_NAME).png|" assets/packaging/$(APP_NAME).desktop > $(PREFIX_APPS)/$(APP_NAME).desktop
 	@command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database $(PREFIX_APPS) || true
 	@command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t $(PREFIX_ICONS) || true
 	@echo "Instalado em $(PREFIX_BIN)/$(APP_NAME) com ícone e atalho de desktop."
