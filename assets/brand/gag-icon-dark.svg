@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img" aria-label="Go Agents Go">
+  <rect x="6" y="6" width="52" height="52" rx="13" fill="#F8FAFC"/>
+  <path d="M28.60 15.00 H35.40 L22.30 48.50 H15.50 Z" fill="#0B0F19"/>
+  <path d="M36.70 18.32 L48.50 48.50 H41.70 L33.30 27.02 Z" fill="#6366F1"/>
+  <path d="M32.00 37.20 L37.00 42.20 L32.00 47.20 L27.00 42.20 Z" fill="#00ADD8"/>
+  <path d="M47.50 13.60 Q48.00 17.50 51.90 18.00 Q48.00 18.50 47.50 22.40 Q47.00 18.50 43.10 18.00 Q47.00 17.50 47.50 13.60 Z" fill="#00ADD8"/>
+</svg>

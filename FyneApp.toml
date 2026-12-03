@@ -1,0 +1,8 @@
+Website = "https://github.com/luw17/go-agents-go"
+
+[Details]
+  Icon = "assets/brand/gag-app-icon.png"
+  Name = "Go Agents Go!"
+  ID = "dev.goagentsgo.app"
+  Version = "1.0.0"
+  Build = 1

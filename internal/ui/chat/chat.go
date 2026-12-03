@@ -15,6 +15,7 @@ import (
 	"fyne.io/fyne/v2/widget"
 
 	"go-agents-go/internal/store"
+	uiassets "go-agents-go/internal/ui/assets"
 	uitheme "go-agents-go/internal/ui/theme"
 )
 
@@ -331,9 +332,20 @@ func (p *Panel) RenderChat(proj *store.Project, chat *store.Chat) {
 
 	if proj == nil || chat == nil {
 		p.activeWorkDir = ""
+		logo := canvas.NewImageFromResource(uiassets.AppIcon)
+		logo.FillMode = canvas.ImageFillContain
+		logo.SetMinSize(fyne.NewSize(56, 56))
+		brand := canvas.NewText("Go Agents Go!", uitheme.Text)
+		brand.TextSize = uitheme.FontSizeUI + 4
+		brand.TextStyle = fyne.TextStyle{Bold: true}
+		brand.Alignment = fyne.TextAlignCenter
 		empty := widget.NewLabel("Adicione ou selecione um projeto na barra lateral para começar.")
 		empty.Alignment = fyne.TextAlignCenter
-		p.list.Add(container.NewCenter(empty))
+		p.list.Add(container.NewCenter(container.NewPadded(container.NewVBox(
+			container.NewCenter(logo),
+			brand,
+			empty,
+		))))
 		p.showingEmpty = true
 		p.list.Refresh()
 		return
@@ -474,8 +486,12 @@ func (p *Panel) makeEmptyState(proj *store.Project) fyne.CanvasObject {
 		p.suggestionBtn("Rodar testes e corrigir falhas"),
 	)
 
+	emblem := canvas.NewImageFromResource(uiassets.TopBarIcon)
+	emblem.FillMode = canvas.ImageFillContain
+	emblem.SetMinSize(fyne.NewSize(26, 26))
+
 	return container.NewPadded(makeCard(uitheme.Surface, uitheme.Border, container.NewVBox(
-		container.NewHBox(widget.NewIcon(uitheme.IconSparkles), title),
+		container.NewHBox(emblem, title),
 		sub,
 		hint,
 		suggestions,

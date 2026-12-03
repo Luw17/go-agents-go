@@ -22,6 +22,7 @@ import (
 	"go-agents-go/internal/agent/claudecode"
 	"go-agents-go/internal/secrets"
 	"go-agents-go/internal/store"
+	uiassets "go-agents-go/internal/ui/assets"
 	"go-agents-go/internal/ui/chat"
 	"go-agents-go/internal/ui/inspector"
 	"go-agents-go/internal/ui/settings"
@@ -55,6 +56,7 @@ type workspaceWindow struct {
 	inspector *inspector.Panel
 
 	topBarBg     *canvas.Rectangle
+	brandTxt     *canvas.Text
 	projBadgeTxt *canvas.Text
 	statusTxt    *canvas.Text
 	exitFocusBtn *widget.Button
@@ -70,6 +72,7 @@ type workspaceWindow struct {
 
 func New(st *store.Store, vault *secrets.Vault, prov *claudecode.Provider) *App {
 	fa := app.NewWithID("dev.goagentsgo.app")
+	fa.SetIcon(uiassets.AppIcon)
 	a := &App{
 		fyneApp:  fa,
 		store:    st,
@@ -135,14 +138,15 @@ func (a *App) applyTheme() {
 
 func (a *App) openWindow(isolatedProjID string) {
 	isDedicated := isolatedProjID != ""
-	title := "go-agents-go"
+	title := "Go Agents Go!"
 	if isDedicated {
 		if p := a.store.FindProject(isolatedProjID); p != nil {
-			title = fmt.Sprintf("go-agents-go — %s", p.Name)
+			title = fmt.Sprintf("Go Agents Go! — %s", p.Name)
 		}
 	}
 
 	w := a.fyneApp.NewWindow(title)
+	w.SetIcon(uiassets.AppIcon)
 	if isDedicated {
 		w.Resize(fyne.NewSize(1240, 800))
 	} else {
@@ -234,9 +238,13 @@ func (a *App) openWindow(isolatedProjID string) {
 func (ww *workspaceWindow) buildLayout() {
 	prefs := &ww.app.store.Data.Prefs
 
-	brandTxt := canvas.NewText("go-agents-go", uitheme.Text)
-	brandTxt.TextSize = 14
-	brandTxt.TextStyle = fyne.TextStyle{Bold: true}
+	brandLogo := canvas.NewImageFromResource(uiassets.TopBarIcon)
+	brandLogo.FillMode = canvas.ImageFillContain
+	brandLogo.SetMinSize(fyne.NewSize(24, 24))
+
+	ww.brandTxt = canvas.NewText("Go Agents Go!", uitheme.Text)
+	ww.brandTxt.TextSize = 14
+	ww.brandTxt.TextStyle = fyne.TextStyle{Bold: true}
 
 	ww.projBadgeTxt = canvas.NewText("Sem projeto", uitheme.Cyan)
 	ww.projBadgeTxt.TextSize = 11.5
@@ -334,8 +342,8 @@ func (ww *workspaceWindow) buildLayout() {
 		ww.topBarBg,
 		container.NewPadded(container.NewHBox(
 			toggleLeftBtn,
-			widget.NewIcon(uitheme.IconSparkles),
-			brandTxt,
+			brandLogo,
+			ww.brandTxt,
 			projBadge,
 			ww.exitFocusBtn,
 			openExtBtn,
@@ -390,6 +398,10 @@ func (ww *workspaceWindow) focusedProjectID() string {
 func (ww *workspaceWindow) refreshThemeAndStatus() {
 	ww.topBarBg.FillColor = uitheme.Surface
 	ww.topBarBg.Refresh()
+	if ww.brandTxt != nil {
+		ww.brandTxt.Color = uitheme.Text
+		ww.brandTxt.Refresh()
+	}
 	ww.projBadgeTxt.Color = uitheme.Cyan
 	ww.projBadgeTxt.Refresh()
 	ww.sidebar.RefreshTheme()

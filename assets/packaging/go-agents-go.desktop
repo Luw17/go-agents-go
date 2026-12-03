@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Go Agents Go!
+Comment=Cliente desktop nativo em Go + Fyne para agentes de código (Claude Code)
+Exec=go-agents-go
+Icon=go-agents-go
+Terminal=false
+Categories=Development;IDE;
+Keywords=ai;agent;claude;code;go;fyne;
+StartupNotify=true
+StartupWMClass=go-agents-go

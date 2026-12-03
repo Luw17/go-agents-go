@@ -1,3 +1,11 @@
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/gag-logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/brand/gag-logo-light.svg">
+    <img alt="Go Agents Go!" src="assets/brand/gag-logo-light.svg" width="380">
+  </picture>
+</p>
+
 # Go Agents Go!
 
 > Cliente desktop nativo em Go + Fyne (sem Electron, sem WebView) para trabalhar com agentes de código via CLI no **Linux** e **Windows** — começando com suporte completo ao **Claude Code**.
@@ -51,6 +59,9 @@ make run
 
 # Compilar binário Linux (gera bin/go-agents-go)
 make build
+
+# Instalar no Linux (~/.local/bin + ícone + atalho .desktop no menu de apps)
+make install
 
 # Cross-compile para Windows 64-bit a partir do Linux (gera bin/go-agents-go.exe)
 make build-windows

@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img" aria-label="Go Agents Go">
+  <defs>
+    <linearGradient id="bgGrad" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#192138"/>
+      <stop offset="100%" stop-color="#0B0F1A"/>
+    </linearGradient>
+    <radialGradient id="ambientGlow" cx="32" cy="36" r="24" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6366F1" stop-opacity="0.22"/>
+      <stop offset="60%" stop-color="#00ADD8" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#0B0F1A" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rimGrad" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#475580" stop-opacity="0.9"/>
+      <stop offset="50%" stop-color="#6366F1" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#00ADD8" stop-opacity="0.6"/>
+    </linearGradient>
+    <linearGradient id="indigoLeg" x1="34" y1="18" x2="49" y2="49" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#818CF8"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+    <linearGradient id="cyanCore" x1="27" y1="37" x2="37" y2="47" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#00ADD8"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="url(#bgGrad)"/>
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="url(#ambientGlow)"/>
+  <rect x="4.75" y="4.75" width="54.5" height="54.5" rx="13.25" stroke="url(#rimGrad)" stroke-width="1.5"/>
+  <path d="M28.60 15.00 H35.40 L22.30 48.50 H15.50 Z" fill="#F8FAFC"/>
+  <path d="M36.70 18.32 L48.50 48.50 H41.70 L33.30 27.02 Z" fill="url(#indigoLeg)"/>
+  <path d="M32.00 37.20 L37.00 42.20 L32.00 47.20 L27.00 42.20 Z" fill="url(#cyanCore)"/>
+  <path d="M47.50 13.60 Q48.00 17.50 51.90 18.00 Q48.00 18.50 47.50 22.40 Q47.00 18.50 43.10 18.00 Q47.00 17.50 47.50 13.60 Z" fill="#00ADD8"/>
+</svg>
