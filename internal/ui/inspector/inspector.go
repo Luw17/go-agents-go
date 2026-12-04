@@ -393,7 +393,10 @@ func New(cb Callbacks) *Panel {
 		container.NewScroll(p.fileEditor),
 	)
 
-	p.fileSplit = container.NewHSplit(fileExplorerPane, editorPane)
+	p.fileSplit = container.NewHSplit(
+		wrapPaneMinWidth(110, fileExplorerPane),
+		wrapPaneMinWidth(140, editorPane),
+	)
 	p.fileSplit.Offset = 0.30
 
 	// --- Metrics & Terminal Tab ---
@@ -459,6 +462,31 @@ func New(cb Callbacks) *Panel {
 
 func (p *Panel) CanvasObject() fyne.CanvasObject {
 	return p.root
+}
+
+type minWidthLayout struct {
+	minWidth float32
+}
+
+func (l *minWidthLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
+	var minH float32
+	for _, o := range objects {
+		if h := o.MinSize().Height; h > minH {
+			minH = h
+		}
+	}
+	return fyne.NewSize(l.minWidth, minH)
+}
+
+func (l *minWidthLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
+	for _, o := range objects {
+		o.Move(fyne.NewPos(0, 0))
+		o.Resize(size)
+	}
+}
+
+func wrapPaneMinWidth(minW float32, obj fyne.CanvasObject) fyne.CanvasObject {
+	return container.New(&minWidthLayout{minWidth: minW}, obj)
 }
 
 func (p *Panel) RefreshTheme() {

@@ -15,27 +15,38 @@ const (
 	EventError      EventKind = "error"
 )
 
+// PermissionDenial describes a tool call that Claude Code blocked because
+// the user had not yet granted permission in non-interactive mode.
+type PermissionDenial struct {
+	ToolName  string
+	ToolUseID string
+	ToolInput string
+}
+
 // Event is a normalized streaming event emitted by any Agent Provider.
 type Event struct {
-	Kind       EventKind
-	SessionID  string
-	Text       string
-	ToolName   string
-	ToolID     string
-	ToolInput  string
-	CostUSD    float64
-	TokensIn   int
-	TokensOut  int
-	DurationMs int64
-	Err        error
+	Kind              EventKind
+	SessionID         string
+	Text              string
+	ToolName          string
+	ToolID            string
+	ToolInput         string
+	ToolIsError       bool
+	PermissionDenials []PermissionDenial
+	CostUSD           float64
+	TokensIn          int
+	TokensOut         int
+	DurationMs        int64
+	Err               error
 }
 
 // SendOptions configures a single prompt turn against a Provider.
 type SendOptions struct {
-	WorkDir   string
-	SessionID string
-	Model     string
-	Mode      string // "acceptEdits", "plan", "default"
+	WorkDir      string
+	SessionID    string
+	Model        string
+	Mode         string   // "acceptEdits", "plan", "bypassPermissions", "default"
+	AllowedTools []string // e.g. ["WebSearch", "WebFetch", "Bash(git status)"]
 }
 
 // Provider is the interface implemented by each coding agent CLI backend

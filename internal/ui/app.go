@@ -196,9 +196,10 @@ func (a *App) openWindow(isolatedProjID string) {
 	})
 
 	ww.chat = chat.New(w, chat.Callbacks{
-		OnSend:     ww.sendPrompt,
-		OnStop:     ww.stopCurrentTurn,
-		OnOpenFile: ww.openFileFromChat,
+		OnSend:         ww.sendPrompt,
+		OnStop:         ww.stopCurrentTurn,
+		OnOpenFile:     ww.openFileFromChat,
+		OnApproveTools: ww.approveToolsAndContinue,
 	})
 	ww.chat.SetDefaultModel(a.store.Data.Prefs.DefaultModel)
 
@@ -214,6 +215,17 @@ func (a *App) openWindow(isolatedProjID string) {
 
 	w.SetOnClosed(func() {
 		ww.stopCurrentTurn()
+		// Persist user's custom split sizes before closing.
+		if !ww.isDedicated {
+			prefs := &a.store.Data.Prefs
+			if ww.sidebarVisible && ww.mainSplit.Offset > 0.04 && ww.mainSplit.Offset < 0.88 {
+				prefs.MainSplitOffset = ww.mainSplit.Offset
+			}
+			if ww.inspectorVisible && ww.centerRight.Offset > 0.12 && ww.centerRight.Offset < 0.96 {
+				prefs.RightSplitOffset = ww.centerRight.Offset
+			}
+			_ = a.store.Save()
+		}
 		a.mu.Lock()
 		out := a.windows[:0]
 		for _, item := range a.windows {
@@ -272,14 +284,20 @@ func (ww *workspaceWindow) buildLayout() {
 	})
 	settingsBtn.Importance = widget.LowImportance
 
-	ww.centerRight = container.NewHSplit(ww.chat.CanvasObject(), ww.inspector.CanvasObject())
+	ww.centerRight = container.NewHSplit(
+		wrapMinWidth(220, ww.chat.CanvasObject()),
+		wrapMinWidth(160, ww.inspector.CanvasObject()),
+	)
 	ww.centerRight.Offset = prefs.RightSplitOffset
 	if !ww.inspectorVisible {
 		ww.centerRight.Trailing.Hide()
 		ww.centerRight.Offset = 1.0
 	}
 
-	ww.mainSplit = container.NewHSplit(ww.sidebar.CanvasObject(), ww.centerRight)
+	ww.mainSplit = container.NewHSplit(
+		wrapMinWidth(130, ww.sidebar.CanvasObject()),
+		ww.centerRight,
+	)
 	ww.mainSplit.Offset = prefs.MainSplitOffset
 	if !ww.sidebarVisible {
 		ww.mainSplit.Leading.Hide()
@@ -368,6 +386,33 @@ func makeBadge(bg color.Color, content fyne.CanvasObject) fyne.CanvasObject {
 	rect.StrokeColor = uitheme.Border
 	rect.StrokeWidth = 1
 	return container.NewStack(rect, container.NewPadded(content))
+}
+
+// flexiblePaneLayout caps the reported minimum width of a split pane so the user
+// can freely resize panels wider or narrower without Fyne's HSplit clamping early.
+type flexiblePaneLayout struct {
+	minWidth float32
+}
+
+func (l *flexiblePaneLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
+	var minH float32
+	for _, o := range objects {
+		if h := o.MinSize().Height; h > minH {
+			minH = h
+		}
+	}
+	return fyne.NewSize(l.minWidth, minH)
+}
+
+func (l *flexiblePaneLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
+	for _, o := range objects {
+		o.Move(fyne.NewPos(0, 0))
+		o.Resize(size)
+	}
+}
+
+func wrapMinWidth(minW float32, obj fyne.CanvasObject) fyne.CanvasObject {
+	return container.New(&flexiblePaneLayout{minWidth: minW}, obj)
 }
 
 func (ww *workspaceWindow) activeContext() (*store.Project, *store.Chat) {
@@ -836,6 +881,41 @@ func (ww *workspaceWindow) stopCurrentTurn() {
 	}
 }
 
+func (ww *workspaceWindow) isStreaming() bool {
+	ww.mu.Lock()
+	defer ww.mu.Unlock()
+	return ww.cancelTurn != nil
+}
+
+func (ww *workspaceWindow) approveToolsAndContinue(tools []string, always bool) {
+	_, ch := ww.activeContext()
+	if ch == nil || len(tools) == 0 {
+		return
+	}
+	ch.AllowedTools = store.MergeAllowedTools(ch.AllowedTools, tools)
+	if always {
+		ww.app.store.Data.Prefs.AllowedTools = store.MergeAllowedTools(ww.app.store.Data.Prefs.AllowedTools, tools)
+	}
+	_ = ww.app.store.Save()
+
+	scope := "neste chat"
+	if always {
+		scope = "sempre"
+	}
+	ww.inspector.AppendLog(fmt.Sprintf("OK permissão concedida (%s): %s", scope, strings.Join(tools, ", ")))
+
+	mode := ww.chat.CurrentMode()
+	if mode == "" && ch.Mode != "" {
+		mode = ch.Mode
+	}
+	model := ww.chat.CurrentModel()
+	if model == "" && ch.Model != "" {
+		model = ch.Model
+	}
+	continuePrompt := fmt.Sprintf("Permissão concedida para %s. Pode continuar e concluir a tarefa anterior.", strings.Join(tools, ", "))
+	ww.sendPrompt(continuePrompt, mode, model, nil)
+}
+
 func (ww *workspaceWindow) sendPrompt(prompt, mode, model string, images []string) {
 	proj, ch := ww.activeContext()
 	if proj == nil || ch == nil {
@@ -885,7 +965,8 @@ func (ww *workspaceWindow) sendPrompt(prompt, mode, model string, images []strin
 	ww.cancelTurn = cancel
 	ww.mu.Unlock()
 
-	ww.inspector.AppendLog(fmt.Sprintf("$ claude -p %q (dir=%s, mode=%s, imgs=%d)", prompt, proj.Name, mode, len(images)))
+	allowedTools := store.MergeAllowedTools(ww.app.store.Data.Prefs.AllowedTools, ch.AllowedTools)
+	ww.inspector.AppendLog(fmt.Sprintf("$ claude -p %q (dir=%s, mode=%s, tools=%d, imgs=%d)", prompt, proj.Name, mode, len(allowedTools), len(images)))
 
 	go func() {
 		defer func() {
@@ -896,10 +977,11 @@ func (ww *workspaceWindow) sendPrompt(prompt, mode, model string, images []strin
 		}()
 
 		evCh, err := ww.app.provider.Send(ctx, cliPrompt, agent.SendOptions{
-			WorkDir:   proj.Path,
-			SessionID: ch.SessionID,
-			Model:     model,
-			Mode:      mode,
+			WorkDir:      proj.Path,
+			SessionID:    ch.SessionID,
+			Model:        model,
+			Mode:         mode,
+			AllowedTools: allowedTools,
 		})
 		if err != nil {
 			errText := fmt.Sprintf("**Erro ao executar %s:**\n\n%s", ww.app.provider.Name(), err.Error())
@@ -925,9 +1007,39 @@ func (ww *workspaceWindow) sendPrompt(prompt, mode, model string, images []strin
 			CreatedAt: time.Now(),
 		}
 
+		denialByTool := make(map[string]agent.PermissionDenial)
+		var denialOrder []string
+		recordDenials := func(list []agent.PermissionDenial) {
+			for _, d := range list {
+				name := strings.TrimSpace(d.ToolName)
+				if name == "" {
+					continue
+				}
+				if d.ToolInput == "" && d.ToolUseID != "" {
+					for _, tc := range assistantMsg.ToolCalls {
+						if tc.ID == d.ToolUseID && tc.Input != "" {
+							d.ToolInput = tc.Input
+							break
+						}
+					}
+				}
+				if existing, ok := denialByTool[name]; ok {
+					if existing.ToolInput == "" && d.ToolInput != "" {
+						denialByTool[name] = d
+					}
+					continue
+				}
+				denialByTool[name] = d
+				denialOrder = append(denialOrder, name)
+			}
+		}
+
 		for ev := range evCh {
 			if ev.SessionID != "" {
 				ch.SessionID = ev.SessionID
+			}
+			if len(ev.PermissionDenials) > 0 {
+				recordDenials(ev.PermissionDenials)
 			}
 			switch ev.Kind {
 			case agent.EventInit:
@@ -1007,8 +1119,17 @@ func (ww *workspaceWindow) sendPrompt(prompt, mode, model string, images []strin
 		ch.UpdatedAt = time.Now()
 		_ = ww.app.store.Save()
 
+		var pendingDenials []agent.PermissionDenial
+		for _, name := range denialOrder {
+			pendingDenials = append(pendingDenials, denialByTool[name])
+		}
+
 		fyne.Do(func() {
 			ww.chat.UpdateLiveFileLinks(assistantMsg.Text, assistantMsg.ToolCalls)
+			if len(pendingDenials) > 0 {
+				ww.chat.ShowPermissionPrompt(pendingDenials)
+				ww.inspector.AppendLog(fmt.Sprintf("PERM autorização solicitada: %s", strings.Join(denialOrder, ", ")))
+			}
 			ww.chat.SetStreaming(false)
 			ww.resetStatusBadge()
 			ww.updateSessionMetrics(ch)
@@ -1018,20 +1139,31 @@ func (ww *workspaceWindow) sendPrompt(prompt, mode, model string, images []strin
 }
 
 func (ww *workspaceWindow) resetStatusBadge() {
-	if _, ok := ww.app.provider.Available(); !ok {
-		ww.statusTxt.Text = "● Claude Code (CLI ausente)"
-		ww.statusTxt.Color = uitheme.Amber
-		ww.statusTxt.Refresh()
-		return
-	}
-	auth := ww.app.provider.AuthStatus()
-	switch auth {
-	case claudecode.AuthAccount, claudecode.AuthAPIKey:
-		ww.statusTxt.Text = "● Claude Code"
-		ww.statusTxt.Color = uitheme.Green
-	default:
-		ww.statusTxt.Text = "● Claude Code (Não autenticado)"
-		ww.statusTxt.Color = uitheme.Amber
-	}
-	ww.statusTxt.Refresh()
+	go func() {
+		_, ok := ww.app.provider.Available()
+		var auth claudecode.AuthKind
+		if ok {
+			auth = ww.app.provider.AuthStatus()
+		}
+		fyne.Do(func() {
+			if ww.isStreaming() {
+				return
+			}
+			if !ok {
+				ww.statusTxt.Text = "● Claude Code (CLI ausente)"
+				ww.statusTxt.Color = uitheme.Amber
+				ww.statusTxt.Refresh()
+				return
+			}
+			switch auth {
+			case claudecode.AuthAccount, claudecode.AuthAPIKey:
+				ww.statusTxt.Text = "● Claude Code"
+				ww.statusTxt.Color = uitheme.Green
+			default:
+				ww.statusTxt.Text = "● Claude Code (Não autenticado)"
+				ww.statusTxt.Color = uitheme.Amber
+			}
+			ww.statusTxt.Refresh()
+		})
+	}()
 }

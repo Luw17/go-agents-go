@@ -35,13 +35,14 @@ type Message struct {
 
 // Chat represents a conversation nested inside a Project.
 type Chat struct {
-	ID        string    `json:"id"`
-	Title     string    `json:"title"`
-	SessionID string    `json:"session_id,omitempty"` // Claude Code --resume ID
-	Model     string    `json:"model,omitempty"`
-	Mode      string    `json:"mode,omitempty"`
-	Messages  []Message `json:"messages"`
-	UpdatedAt time.Time `json:"updated_at"`
+	ID           string    `json:"id"`
+	Title        string    `json:"title"`
+	SessionID    string    `json:"session_id,omitempty"` // Claude Code --resume ID
+	Model        string    `json:"model,omitempty"`
+	Mode         string    `json:"mode,omitempty"`
+	AllowedTools []string  `json:"allowed_tools,omitempty"` // per-chat granted tool permissions
+	Messages     []Message `json:"messages"`
+	UpdatedAt    time.Time `json:"updated_at"`
 }
 
 // Group organizes related projects in the sidebar (e.g. "Cliente X", "Pessoal").
@@ -70,10 +71,11 @@ type Preferences struct {
 	FontSize         string  `json:"font_size"`         // legacy fallback: "small", "medium", "large"
 	FontSizePx       float32 `json:"font_size_px"`      // 11..20 (default 13)
 	CodeFontSizePx   float32 `json:"code_font_size_px"` // 10..18 (default 12)
-	ExternalEditor   string  `json:"external_editor"`   // e.g. "code", "cursor", "zed"
-	ClaudeBinary     string  `json:"claude_binary"`     // optional custom path to claude binary
-	DefaultModel     string  `json:"default_model"`     // optional model override
-	SidebarVisible   bool    `json:"sidebar_visible"`
+	ExternalEditor   string   `json:"external_editor"`   // e.g. "code", "cursor", "zed"
+	ClaudeBinary     string   `json:"claude_binary"`     // optional custom path to claude binary
+	DefaultModel     string   `json:"default_model"`     // optional model override
+	AllowedTools     []string `json:"allowed_tools,omitempty"` // global pre-approved Claude Code tools
+	SidebarVisible   bool     `json:"sidebar_visible"`
 	InspectorVisible bool    `json:"inspector_visible"`
 	MainSplitOffset  float64 `json:"main_split_offset"`
 	RightSplitOffset float64 `json:"right_split_offset"`
@@ -195,10 +197,10 @@ func (s *Store) normalizePrefs() {
 	if s.Data.Prefs.ExternalEditor == "" {
 		s.Data.Prefs.ExternalEditor = def.ExternalEditor
 	}
-	if s.Data.Prefs.MainSplitOffset <= 0.05 || s.Data.Prefs.MainSplitOffset >= 0.8 {
+	if s.Data.Prefs.MainSplitOffset <= 0.04 || s.Data.Prefs.MainSplitOffset >= 0.88 {
 		s.Data.Prefs.MainSplitOffset = def.MainSplitOffset
 	}
-	if s.Data.Prefs.RightSplitOffset <= 0.2 || s.Data.Prefs.RightSplitOffset >= 0.95 {
+	if s.Data.Prefs.RightSplitOffset <= 0.12 || s.Data.Prefs.RightSplitOffset >= 0.96 {
 		s.Data.Prefs.RightSplitOffset = def.RightSplitOffset
 	}
 }
@@ -493,6 +495,29 @@ func (s *Store) MergeImportedChats(projID string, imported []*Chat) int {
 
 	s.ensureActive()
 	return added
+}
+
+// MergeAllowedTools merges two tool-name slices, trimming whitespace and removing duplicates.
+func MergeAllowedTools(groups ...[]string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, g := range groups {
+		for _, raw := range g {
+			t := strings.TrimSpace(raw)
+			if t == "" || seen[t] {
+				continue
+			}
+			seen[t] = true
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// ParseAllowedToolsCSV parses a comma-separated list of tool names into a normalized slice.
+func ParseAllowedToolsCSV(csv string) []string {
+	parts := strings.Split(csv, ",")
+	return MergeAllowedTools(parts)
 }
 
 // --- Lookups ---

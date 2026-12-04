@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync/atomic"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
@@ -56,6 +57,7 @@ var iconColorOptions = []labeledOption{
 // Show opens the Settings & Authentication modal dialog.
 func Show(win fyne.Window, st *store.Store, vault *secrets.Vault, prov *claudecode.Provider, onApply func()) {
 	prefs := &st.Data.Prefs
+	suppressApply := true
 
 	// --- Tab 1: Aparência ---
 	surfLabels := make([]string, len(surfaceOptions))
@@ -67,6 +69,9 @@ func Show(win fyne.Window, st *store.Store, vault *secrets.Vault, prov *claudeco
 		}
 	}
 	surfaceSelect := widget.NewSelect(surfLabels, func(sel string) {
+		if suppressApply {
+			return
+		}
 		for _, o := range surfaceOptions {
 			if o.Label == sel {
 				prefs.SurfacePalette = o.Value
@@ -94,6 +99,9 @@ func Show(win fyne.Window, st *store.Store, vault *secrets.Vault, prov *claudeco
 		}
 	}
 	accentSelect := widget.NewSelect(accentLabels, func(sel string) {
+		if suppressApply {
+			return
+		}
 		for _, o := range accentOptions {
 			if o.Label == sel {
 				prefs.Accent = o.Value
@@ -116,6 +124,9 @@ func Show(win fyne.Window, st *store.Store, vault *secrets.Vault, prov *claudeco
 		}
 	}
 	iconSelect := widget.NewSelect(iconLabels, func(sel string) {
+		if suppressApply {
+			return
+		}
 		for _, o := range iconColorOptions {
 			if o.Label == sel {
 				prefs.IconColor = o.Value
@@ -139,6 +150,9 @@ func Show(win fyne.Window, st *store.Store, vault *secrets.Vault, prov *claudeco
 		uiFontVal.SetText(fmt.Sprintf("%.0f px", v))
 	}
 	uiFontSlider.OnChangeEnded = func(v float64) {
+		if suppressApply {
+			return
+		}
 		prefs.FontSizePx = float32(v)
 		_ = st.Save()
 		if onApply != nil {
@@ -156,6 +170,9 @@ func Show(win fyne.Window, st *store.Store, vault *secrets.Vault, prov *claudeco
 		codeFontVal.SetText(fmt.Sprintf("%.0f px", v))
 	}
 	codeFontSlider.OnChangeEnded = func(v float64) {
+		if suppressApply {
+			return
+		}
 		prefs.CodeFontSizePx = float32(v)
 		_ = st.Save()
 		if onApply != nil {
@@ -171,17 +188,20 @@ func Show(win fyne.Window, st *store.Store, vault *secrets.Vault, prov *claudeco
 		prefs.IconColor = def.IconColor
 		prefs.FontSizePx = def.FontSizePx
 		prefs.CodeFontSizePx = def.CodeFontSizePx
+		suppressApply = true
 		surfaceSelect.SetSelected(surfaceOptions[0].Label)
 		accentSelect.SetSelected(accentOptions[0].Label)
 		iconSelect.SetSelected(iconColorOptions[0].Label)
 		uiFontSlider.SetValue(float64(def.FontSizePx))
 		codeFontSlider.SetValue(float64(def.CodeFontSizePx))
+		suppressApply = false
 		_ = st.Save()
 		if onApply != nil {
 			onApply()
 		}
 	})
 	resetLookBtn.Importance = widget.LowImportance
+	suppressApply = false
 
 	appearanceTab := container.NewVScroll(container.NewPadded(container.NewVBox(
 		widget.NewForm(
@@ -195,63 +215,88 @@ func Show(win fyne.Window, st *store.Store, vault *secrets.Vault, prov *claudeco
 	)))
 
 	// --- Tab 2: Autenticação & CLI ---
-	cliStatus := canvas.NewText("", uitheme.Green)
+	var closed atomic.Bool
+
+	cliStatus := canvas.NewText("Verificando CLI...", uitheme.Muted)
 	cliStatus.TextSize = uitheme.FontSizeUI - 1
 	cliStatus.TextStyle = fyne.TextStyle{Bold: true}
-	refreshCLIStatus := func() {
-		if binPath, found := prov.Available(); found {
-			cliStatus.Text = "CLI detectado: " + binPath
-			cliStatus.Color = uitheme.Green
-		} else {
-			cliStatus.Text = "CLI não encontrado — instale com: npm i -g @anthropic-ai/claude-code"
-			cliStatus.Color = uitheme.Amber
-		}
-		cliStatus.Refresh()
-	}
-	refreshCLIStatus()
 
-	authStatusTxt := canvas.NewText("", uitheme.Cyan)
+	authStatusTxt := canvas.NewText("Status: verificando...", uitheme.Muted)
 	authStatusTxt.TextSize = uitheme.FontSizeUI - 0.5
 	authStatusTxt.TextStyle = fyne.TextStyle{Bold: true}
-	vaultInfoTxt := canvas.NewText("Armazenamento: "+vault.BackendName(), uitheme.Muted)
+	vaultInfoTxt := canvas.NewText("Armazenamento seguro: "+vault.BackendName(), uitheme.Muted)
 	vaultInfoTxt.TextSize = uitheme.FontSizeUI - 2
 
-	refreshAuthStatus := func() {
-		auth := prov.AuthStatus()
-		authStatusTxt.Text = "Status: " + string(auth)
-		switch auth {
-		case claudecode.AuthAccount, claudecode.AuthAPIKey:
-			authStatusTxt.Color = uitheme.Green
-		default:
-			authStatusTxt.Color = uitheme.Amber
-		}
-		authStatusTxt.Refresh()
-		vaultInfoTxt.Text = "Armazenamento seguro: " + vault.BackendName()
-		vaultInfoTxt.Refresh()
+	// Refresh CLI & Auth status off the UI thread so opening Settings never blocks
+	// on D-Bus keyring IPC or `claude auth status` subprocesses.
+	refreshStatusAsync := func() {
+		go func() {
+			binPath, found := prov.Available()
+			auth := prov.AuthStatus()
+			backend := vault.BackendName()
+			if closed.Load() {
+				return
+			}
+			fyne.Do(func() {
+				if closed.Load() {
+					return
+				}
+				if found {
+					cliStatus.Text = "CLI detectado: " + binPath
+					cliStatus.Color = uitheme.Green
+				} else {
+					cliStatus.Text = "CLI não encontrado — instale com: npm i -g @anthropic-ai/claude-code"
+					cliStatus.Color = uitheme.Amber
+				}
+				cliStatus.Refresh()
+
+				authStatusTxt.Text = "Status: " + string(auth)
+				switch auth {
+				case claudecode.AuthAccount, claudecode.AuthAPIKey:
+					authStatusTxt.Color = uitheme.Green
+				default:
+					authStatusTxt.Color = uitheme.Amber
+				}
+				authStatusTxt.Refresh()
+
+				vaultInfoTxt.Text = "Armazenamento seguro: " + backend
+				vaultInfoTxt.Refresh()
+			})
+		}()
 	}
-	refreshAuthStatus()
 
 	feedbackLbl := widget.NewLabel("")
 	feedbackLbl.Wrapping = fyne.TextWrapWord
 
 	loginBtn := widget.NewButton("Conectar Conta Anthropic (Navegador)", func() {
-		bin, ok := prov.Available()
-		if !ok {
-			feedbackLbl.SetText("Instale o Claude Code CLI primeiro ou informe o caminho do binário abaixo.")
-			return
-		}
 		feedbackLbl.SetText("Iniciando fluxo de login do Claude Code...")
 		go func() {
+			bin, ok := prov.Available()
+			if !ok {
+				fyne.Do(func() {
+					if !closed.Load() {
+						feedbackLbl.SetText("Instale o Claude Code CLI primeiro ou informe o caminho do binário abaixo.")
+					}
+				})
+				return
+			}
 			err := claudecode.StartInteractiveLogin(context.Background(), bin, func(msg string) {
-				fyne.Do(func() { feedbackLbl.SetText(msg) })
+				fyne.Do(func() {
+					if !closed.Load() {
+						feedbackLbl.SetText(msg)
+					}
+				})
 			})
 			fyne.Do(func() {
+				if closed.Load() {
+					return
+				}
 				if err != nil {
 					feedbackLbl.SetText("Erro no login: " + err.Error())
 				} else {
 					feedbackLbl.SetText("Autenticação concluída com sucesso!")
 				}
-				refreshAuthStatus()
+				refreshStatusAsync()
 				if onApply != nil {
 					onApply()
 				}
@@ -261,17 +306,20 @@ func Show(win fyne.Window, st *store.Store, vault *secrets.Vault, prov *claudeco
 	loginBtn.Importance = widget.HighImportance
 
 	testBtn := widget.NewButton("Testar Conexão", func() {
-		bin, _ := prov.Available()
 		feedbackLbl.SetText("Testando conexão com Claude Code...")
 		go func() {
+			bin, _ := prov.Available()
 			msg, err := claudecode.TestConnection(context.Background(), bin, vault)
 			fyne.Do(func() {
+				if closed.Load() {
+					return
+				}
 				if err != nil {
 					feedbackLbl.SetText(fmt.Sprintf("%s (%v)", msg, err))
 				} else {
 					feedbackLbl.SetText(msg)
 				}
-				refreshAuthStatus()
+				refreshStatusAsync()
 			})
 		}()
 	})
@@ -285,25 +333,43 @@ func Show(win fyne.Window, st *store.Store, vault *secrets.Vault, prov *claudeco
 			feedbackLbl.SetText("Informe uma API Key válida.")
 			return
 		}
-		if err := vault.SetAPIKey(key); err != nil {
-			feedbackLbl.SetText("Erro ao salvar no cofre: " + err.Error())
-			return
-		}
-		apiKeyEntry.SetText("")
-		feedbackLbl.SetText("API Key salva com segurança em " + vault.BackendName())
-		refreshAuthStatus()
-		if onApply != nil {
-			onApply()
-		}
+		feedbackLbl.SetText("Salvando API Key no cofre seguro...")
+		go func() {
+			err := vault.SetAPIKey(key)
+			backend := vault.BackendName()
+			fyne.Do(func() {
+				if closed.Load() {
+					return
+				}
+				if err != nil {
+					feedbackLbl.SetText("Erro ao salvar no cofre: " + err.Error())
+					return
+				}
+				apiKeyEntry.SetText("")
+				feedbackLbl.SetText("API Key salva com segurança em " + backend)
+				refreshStatusAsync()
+				if onApply != nil {
+					onApply()
+				}
+			})
+		}()
 	})
 
 	disconnectBtn := widget.NewButton("Desconectar API Key", func() {
-		_ = vault.DeleteAPIKey()
-		feedbackLbl.SetText("API Key removida do cofre seguro.")
-		refreshAuthStatus()
-		if onApply != nil {
-			onApply()
-		}
+		feedbackLbl.SetText("Removendo API Key...")
+		go func() {
+			_ = vault.DeleteAPIKey()
+			fyne.Do(func() {
+				if closed.Load() {
+					return
+				}
+				feedbackLbl.SetText("API Key removida do cofre seguro.")
+				refreshStatusAsync()
+				if onApply != nil {
+					onApply()
+				}
+			})
+		}()
 	})
 
 	binEntry := widget.NewEntry()
@@ -318,18 +384,32 @@ func Show(win fyne.Window, st *store.Store, vault *secrets.Vault, prov *claudeco
 		modelSelect.SetSelected(prefs.DefaultModel)
 	}
 
-	applyCLIBtn := widget.NewButton("Aplicar CLI & Modelo", func() {
+	allowedToolsEntry := widget.NewEntry()
+	allowedToolsEntry.SetPlaceHolder("Ex: WebSearch, WebFetch, Read, Grep, Glob")
+	allowedToolsEntry.SetText(strings.Join(prefs.AllowedTools, ", "))
+
+	addWebToolsBtn := widget.NewButton("+ Permitir WebSearch & WebFetch", func() {
+		merged := store.MergeAllowedTools(
+			store.ParseAllowedToolsCSV(allowedToolsEntry.Text),
+			[]string{"WebSearch", "WebFetch"},
+		)
+		allowedToolsEntry.SetText(strings.Join(merged, ", "))
+	})
+	addWebToolsBtn.Importance = widget.LowImportance
+
+	applyCLIBtn := widget.NewButton("Aplicar CLI & Permissões", func() {
 		prefs.ClaudeBinary = strings.TrimSpace(binEntry.Text)
 		if modelSelect.Selected == "Padrão" {
 			prefs.DefaultModel = ""
 		} else {
 			prefs.DefaultModel = modelSelect.Selected
 		}
+		prefs.AllowedTools = store.ParseAllowedToolsCSV(allowedToolsEntry.Text)
+		allowedToolsEntry.SetText(strings.Join(prefs.AllowedTools, ", "))
 		prov.SetCustomBinary(prefs.ClaudeBinary)
 		_ = st.Save()
-		refreshCLIStatus()
-		refreshAuthStatus()
-		feedbackLbl.SetText("Configurações do CLI salvas.")
+		refreshStatusAsync()
+		feedbackLbl.SetText("Configurações do CLI e permissões salvas.")
 		if onApply != nil {
 			onApply()
 		}
@@ -348,8 +428,9 @@ func Show(win fyne.Window, st *store.Store, vault *secrets.Vault, prov *claudeco
 		widget.NewForm(
 			widget.NewFormItem("Binário Claude", binEntry),
 			widget.NewFormItem("Modelo Padrão", modelSelect),
+			widget.NewFormItem("Ferramentas Permitidas", allowedToolsEntry),
 		),
-		applyCLIBtn,
+		container.NewHBox(applyCLIBtn, addWebToolsBtn),
 		feedbackLbl,
 	)))
 
@@ -384,6 +465,10 @@ func Show(win fyne.Window, st *store.Store, vault *secrets.Vault, prov *claudeco
 	)
 
 	d := dialog.NewCustom("Configurações — go-agents-go", "Fechar", tabs, win)
-	d.Resize(fyne.NewSize(680, 540))
+	d.SetOnClosed(func() {
+		closed.Store(true)
+	})
+	d.Resize(fyne.NewSize(680, 560))
 	d.Show()
+	refreshStatusAsync()
 }

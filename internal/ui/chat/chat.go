@@ -12,8 +12,10 @@ import (
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
+	"go-agents-go/internal/agent"
 	"go-agents-go/internal/store"
 	uiassets "go-agents-go/internal/ui/assets"
 	uitheme "go-agents-go/internal/ui/theme"
@@ -48,9 +50,10 @@ func (e *pasteAwareEntry) TypedShortcut(s fyne.Shortcut) {
 
 // Callbacks connects the chat view to the window controller.
 type Callbacks struct {
-	OnSend     func(prompt, mode, model string, attachments []string)
-	OnStop     func()
-	OnOpenFile func(relPath string)
+	OnSend         func(prompt, mode, model string, attachments []string)
+	OnStop         func()
+	OnOpenFile     func(relPath string)
+	OnApproveTools func(tools []string, always bool)
 }
 
 // Panel renders the scrollable agent conversation timeline and bottom prompt composer.
@@ -77,15 +80,21 @@ type Panel struct {
 	liveThinkLabel *widget.Label
 	liveThinkAcc   *widget.Accordion
 	liveToolsAcc   *widget.Accordion
+	liveBodyBox    *fyne.Container
 	liveBodyRT     *widget.RichText
 	liveFilesBox   *fyne.Container
 	liveMetaTxt    *canvas.Text
+	permCard       fyne.CanvasObject
 }
 
 func New(win fyne.Window, cb Callbacks) *Panel {
 	p := &Panel{win: win, cb: cb}
 
-	p.list = container.NewVBox()
+	p.list = newFitWidthVBox(theme.Padding()*2, func() {
+		if p.scroll != nil {
+			p.scroll.Refresh()
+		}
+	})
 	p.scroll = container.NewVScroll(container.NewPadded(p.list))
 
 	p.promptEntry = newPasteAwareEntry(func(paths []string) {
@@ -94,10 +103,10 @@ func New(win fyne.Window, cb Callbacks) *Panel {
 	p.promptEntry.SetPlaceHolder("Pergunte ao Claude Code... (Ctrl+V cola texto, prints ou arquivos)")
 	p.promptEntry.SetMinRowsVisible(3)
 
-	p.attachBox = container.NewVBox()
+	p.attachBox = newFitWidthVBox(4, nil)
 	p.attachBox.Hide()
 
-	p.modeSelect = widget.NewSelect([]string{"Auto-Edit", "Plan", "Padrão"}, nil)
+	p.modeSelect = widget.NewSelect([]string{"Auto-Edit", "Permitir Tudo", "Plan", "Padrão"}, nil)
 	p.modeSelect.SetSelected("Auto-Edit")
 
 	p.modelSelect = widget.NewSelect([]string{"Padrão", "sonnet", "opus", "haiku"}, nil)
@@ -200,8 +209,8 @@ func (p *Panel) renderPendingAttachments() {
 		return
 	}
 
-	// Arrange attachment chips in neat rows of up to 3 items (click chip to preview, click ✕ to remove).
-	curRow := container.NewHBox()
+	// Arrange attachment chips in a responsive wrapping flow (click chip to preview, click ✕ to remove).
+	flow := newFlowWrap()
 	for i, attPath := range p.pendingAtts {
 		idx := i
 		pathCopy := attPath
@@ -225,12 +234,9 @@ func (p *Panel) renderPendingAttachments() {
 		removeBtn.Importance = widget.LowImportance
 
 		chip := makeCard(uitheme.Card, uitheme.Border, container.NewHBox(previewBtn, removeBtn))
-		curRow.Add(chip)
-		if (i+1)%3 == 0 || i == len(p.pendingAtts)-1 {
-			p.attachBox.Add(curRow)
-			curRow = container.NewHBox()
-		}
+		flow.Add(chip)
 	}
+	p.attachBox.Add(flow)
 	p.attachBox.Show()
 	p.attachBox.Refresh()
 	if p.root != nil {
@@ -288,11 +294,26 @@ func mapMode(uiMode string) string {
 	switch uiMode {
 	case "Auto-Edit":
 		return "acceptEdits"
+	case "Permitir Tudo":
+		return "bypassPermissions"
 	case "Plan":
 		return "plan"
 	default:
 		return "default"
 	}
+}
+
+// CurrentMode returns the CLI permission-mode currently selected in the composer.
+func (p *Panel) CurrentMode() string {
+	return mapMode(p.modeSelect.Selected)
+}
+
+// CurrentModel returns the model override currently selected in the composer ("" for default).
+func (p *Panel) CurrentModel() string {
+	if p.modelSelect.Selected == "Padrão" {
+		return ""
+	}
+	return p.modelSelect.Selected
 }
 
 func (p *Panel) CanvasObject() fyne.CanvasObject {
@@ -328,6 +349,7 @@ func (p *Panel) SetMeta(text string) {
 // RenderChat replaces the timeline with all persisted messages for the active chat.
 func (p *Panel) RenderChat(proj *store.Project, chat *store.Chat) {
 	p.list.Objects = nil
+	p.permCard = nil
 	p.showingEmpty = false
 
 	if proj == nil || chat == nil {
@@ -370,6 +392,7 @@ func (p *Panel) RenderChat(proj *store.Project, chat *store.Chat) {
 		}
 	}
 	p.list.Refresh()
+	p.scroll.Refresh()
 	p.scroll.ScrollToBottom()
 }
 
@@ -395,22 +418,26 @@ func (p *Panel) BeginLiveTurn(userPrompt string, images []string) {
 
 	p.liveBodyRT = widget.NewRichTextFromMarkdown("_Conectando ao Claude Code..._")
 	p.liveBodyRT.Wrapping = fyne.TextWrapWord
+	p.liveBodyBox = newFitWidthVBox(4, nil, p.liveBodyRT)
 
-	p.liveFilesBox = container.NewVBox()
+	p.liveFilesBox = newFitWidthVBox(4, nil)
 	p.liveFilesBox.Hide()
 
 	p.liveMetaTxt = canvas.NewText("", uitheme.Muted)
 	p.liveMetaTxt.TextSize = uitheme.FontSizeUI - 2.5
 
-	p.list.Add(makeCard(uitheme.Surface, uitheme.Border, container.NewVBox(
+	p.ClearPermissionPrompt()
+
+	p.list.Add(makeCard(uitheme.Surface, uitheme.Border, newFitWidthVBox(4, nil,
 		hdr,
 		p.liveThinkAcc,
 		p.liveToolsAcc,
-		p.liveBodyRT,
+		p.liveBodyBox,
 		p.liveFilesBox,
 		p.liveMetaTxt,
 	)))
 	p.list.Refresh()
+	p.scroll.Refresh()
 	p.scroll.ScrollToBottom()
 }
 
@@ -420,6 +447,8 @@ func (p *Panel) UpdateLiveThinking(thinking string) {
 	}
 	p.liveThinkLabel.SetText(thinking)
 	p.liveThinkAcc.Show()
+	p.list.Refresh()
+	p.scroll.Refresh()
 	p.scroll.ScrollToBottom()
 }
 
@@ -435,14 +464,109 @@ func (p *Panel) AddLiveToolCall(tc store.ToolCallRecord) {
 	body.Wrapping = fyne.TextWrapWord
 	p.liveToolsAcc.Append(widget.NewAccordionItem(title, body))
 	p.liveToolsAcc.Show()
+	p.list.Refresh()
+	p.scroll.Refresh()
 	p.scroll.ScrollToBottom()
 }
 
 func (p *Panel) UpdateLiveText(markdown string) {
-	if p.liveBodyRT == nil {
+	if p.liveBodyBox == nil {
 		return
 	}
-	p.liveBodyRT.ParseMarkdown(markdown)
+	// If markdown contains tables or fenced code blocks, render with our responsive block renderer;
+	// otherwise update the fast RichText in place during streaming.
+	if strings.Contains(markdown, "```") || strings.Contains(markdown, "~~~") || strings.Contains(markdown, "|") {
+		p.liveBodyBox.Objects = []fyne.CanvasObject{buildMarkdownBody(markdown)}
+		p.liveBodyBox.Refresh()
+	} else if p.liveBodyRT != nil {
+		if len(p.liveBodyBox.Objects) != 1 || p.liveBodyBox.Objects[0] != p.liveBodyRT {
+			p.liveBodyBox.Objects = []fyne.CanvasObject{p.liveBodyRT}
+		}
+		p.liveBodyRT.ParseMarkdown(markdown)
+		p.liveBodyBox.Refresh()
+	}
+	p.list.Refresh()
+	p.scroll.Refresh()
+	p.scroll.ScrollToBottom()
+}
+
+// ClearPermissionPrompt removes any active tool-permission approval card from the timeline.
+func (p *Panel) ClearPermissionPrompt() {
+	if p.permCard == nil {
+		return
+	}
+	p.list.Remove(p.permCard)
+	p.permCard = nil
+	p.list.Refresh()
+	p.scroll.Refresh()
+}
+
+// ShowPermissionPrompt renders an interactive approval card in the chat timeline whenever
+// Claude Code blocks one or more tools due to missing non-interactive permissions.
+func (p *Panel) ShowPermissionPrompt(denials []agent.PermissionDenial) {
+	p.ClearPermissionPrompt()
+	if len(denials) == 0 {
+		return
+	}
+
+	seen := make(map[string]bool)
+	var toolNames []string
+	var descLines []string
+	for _, d := range denials {
+		name := strings.TrimSpace(d.ToolName)
+		if name == "" {
+			continue
+		}
+		if !seen[name] {
+			seen[name] = true
+			toolNames = append(toolNames, name)
+		}
+		if d.ToolInput != "" {
+			descLines = append(descLines, fmt.Sprintf("• %s: %s", name, truncate(d.ToolInput, 120)))
+		} else {
+			descLines = append(descLines, fmt.Sprintf("• %s", name))
+		}
+	}
+	if len(toolNames) == 0 {
+		return
+	}
+
+	hdr := canvas.NewText("PERMISSÃO SOLICITADA PELO CLAUDE CODE", uitheme.Amber)
+	hdr.TextSize = uitheme.FontSizeUI - 1.5
+	hdr.TextStyle = fyne.TextStyle{Bold: true}
+
+	info := widget.NewLabel(fmt.Sprintf(
+		"O Claude Code precisa da sua autorização para usar: %s\n\n%s",
+		strings.Join(toolNames, ", "),
+		strings.Join(descLines, "\n"),
+	))
+	info.Wrapping = fyne.TextWrapWord
+
+	allowChatBtn := widget.NewButton("Permitir neste chat e continuar", func() {
+		p.ClearPermissionPrompt()
+		if p.cb.OnApproveTools != nil {
+			p.cb.OnApproveTools(toolNames, false)
+		}
+	})
+	allowChatBtn.Importance = widget.HighImportance
+
+	allowAlwaysBtn := widget.NewButton("Permitir sempre e continuar", func() {
+		p.ClearPermissionPrompt()
+		if p.cb.OnApproveTools != nil {
+			p.cb.OnApproveTools(toolNames, true)
+		}
+	})
+
+	denyBtn := widget.NewButton("Recusar", func() {
+		p.ClearPermissionPrompt()
+	})
+	denyBtn.Importance = widget.LowImportance
+
+	actions := newFlowWrap(allowChatBtn, allowAlwaysBtn, denyBtn)
+	p.permCard = makeCard(uitheme.AmberBg, uitheme.Amber, newFitWidthVBox(6, nil, hdr, info, actions))
+	p.list.Add(p.permCard)
+	p.list.Refresh()
+	p.scroll.Refresh()
 	p.scroll.ScrollToBottom()
 }
 
@@ -473,14 +597,14 @@ func (p *Panel) makeEmptyState(proj *store.Project) fyne.CanvasObject {
 	title.TextSize = uitheme.FontSizeUI + 5
 	title.TextStyle = fyne.TextStyle{Bold: true}
 
-	sub := canvas.NewText(proj.Path, uitheme.Muted)
+	sub := widget.NewLabel(proj.Path)
 	sub.TextStyle = fyne.TextStyle{Monospace: true}
-	sub.TextSize = uitheme.FontSizeCode - 0.5
+	sub.Wrapping = fyne.TextWrapBreak
 
 	hint := widget.NewLabel("Envie um prompt abaixo para iniciar uma conversa com o Claude Code neste projeto.")
 	hint.Wrapping = fyne.TextWrapWord
 
-	suggestions := container.NewHBox(
+	suggestions := newFlowWrap(
 		p.suggestionBtn("Explicar arquitetura do projeto"),
 		p.suggestionBtn("Revisar alterações no git diff"),
 		p.suggestionBtn("Rodar testes e corrigir falhas"),
@@ -490,7 +614,7 @@ func (p *Panel) makeEmptyState(proj *store.Project) fyne.CanvasObject {
 	emblem.FillMode = canvas.ImageFillContain
 	emblem.SetMinSize(fyne.NewSize(26, 26))
 
-	return container.NewPadded(makeCard(uitheme.Surface, uitheme.Border, container.NewVBox(
+	return container.NewPadded(makeCard(uitheme.Surface, uitheme.Border, newFitWidthVBox(6, nil,
 		container.NewHBox(emblem, title),
 		sub,
 		hint,
@@ -518,7 +642,7 @@ func (p *Panel) makeUserCard(text string, images []string) fyne.CanvasObject {
 	items := []fyne.CanvasObject{hdr}
 
 	if len(images) > 0 {
-		attRow := container.NewHBox()
+		attRow := newFlowWrap()
 		for _, attPath := range images {
 			ap := attPath
 			ic := uitheme.IconFileCode
@@ -584,7 +708,7 @@ func (p *Panel) makeUserCard(text string, images []string) fyne.CanvasObject {
 		items = append(items, widget.NewAccordion(accItems...))
 	}
 
-	return makeCard(uitheme.UserCard, uitheme.BorderAccent, container.NewVBox(items...))
+	return makeCard(uitheme.UserCard, uitheme.BorderAccent, newFitWidthVBox(4, nil, items...))
 }
 
 func (p *Panel) makeAssistantCard(m store.Message) fyne.CanvasObject {
@@ -619,9 +743,7 @@ func (p *Panel) makeAssistantCard(m store.Message) fyne.CanvasObject {
 	}
 
 	if m.Text != "" {
-		rt := widget.NewRichTextFromMarkdown(m.Text)
-		rt.Wrapping = fyne.TextWrapWord
-		items = append(items, rt)
+		items = append(items, buildMarkdownBody(m.Text))
 	}
 
 	if files := extractProjectFiles(p.activeWorkDir, m.Text, m.ToolCalls); len(files) > 0 {
@@ -637,7 +759,7 @@ func (p *Panel) makeAssistantCard(m store.Message) fyne.CanvasObject {
 		items = append(items, meta)
 	}
 
-	return makeCard(uitheme.Surface, uitheme.Border, container.NewVBox(items...))
+	return makeCard(uitheme.Surface, uitheme.Border, newFitWidthVBox(4, nil, items...))
 }
 
 func (p *Panel) buildFileChipsRow(files []string) fyne.CanvasObject {
@@ -645,9 +767,8 @@ func (p *Panel) buildFileChipsRow(files []string) fyne.CanvasObject {
 	lbl.TextSize = uitheme.FontSizeUI - 2.5
 	lbl.TextStyle = fyne.TextStyle{Bold: true}
 
-	rows := container.NewVBox(lbl)
-	curRow := container.NewHBox()
-	for i, rel := range files {
+	flow := newFlowWrap()
+	for _, rel := range files {
 		r := rel
 		btn := widget.NewButtonWithIcon(r, uitheme.IconFileCode, func() {
 			if p.cb.OnOpenFile != nil {
@@ -655,13 +776,9 @@ func (p *Panel) buildFileChipsRow(files []string) fyne.CanvasObject {
 			}
 		})
 		btn.Importance = widget.LowImportance
-		curRow.Add(btn)
-		if (i+1)%3 == 0 || i == len(files)-1 {
-			rows.Add(curRow)
-			curRow = container.NewHBox()
-		}
+		flow.Add(btn)
 	}
-	return rows
+	return newFitWidthVBox(4, nil, lbl, flow)
 }
 
 var fileRefRegex = regexp.MustCompile(`(?:\x60([^\x60\s]+)\x60|\[[^\]]+\]\(([^)\s]+)\)|\b([A-Za-z0-9_.\-/]+\.[A-Za-z0-9]{1,8})\b)`)

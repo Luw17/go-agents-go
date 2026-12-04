@@ -3,21 +3,29 @@ package claudecode
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"go-agents-go/internal/agent"
 )
 
+type rawPermissionDenial struct {
+	ToolName  string          `json:"tool_name"`
+	ToolUseID string          `json:"tool_use_id"`
+	ToolInput json.RawMessage `json:"tool_input"`
+}
+
 type rawLine struct {
-	Type      string          `json:"type"`
-	Subtype   string          `json:"subtype"`
-	SessionID string          `json:"session_id"`
-	Result    string          `json:"result"`
-	IsError   bool            `json:"is_error"`
-	CostUSD   float64         `json:"total_cost_usd"`
-	Duration  int64           `json:"duration_ms"`
-	Message   json.RawMessage `json:"message"`
-	Usage     *rawUsage       `json:"usage"`
+	Type              string                `json:"type"`
+	Subtype           string                `json:"subtype"`
+	SessionID         string                `json:"session_id"`
+	Result            string                `json:"result"`
+	IsError           bool                  `json:"is_error"`
+	CostUSD           float64               `json:"total_cost_usd"`
+	Duration          int64                 `json:"duration_ms"`
+	Message           json.RawMessage       `json:"message"`
+	Usage             *rawUsage             `json:"usage"`
+	PermissionDenials []rawPermissionDenial `json:"permission_denials"`
 }
 
 type rawUsage struct {
@@ -39,7 +47,10 @@ type rawContentBlock struct {
 	Input     json.RawMessage `json:"input"`
 	ToolUseID string          `json:"tool_use_id"`
 	Content   json.RawMessage `json:"content"`
+	IsError   bool            `json:"is_error"`
 }
+
+var permDenialTextRegex = regexp.MustCompile(`(?i)requested permissions? to use ([A-Za-z0-9_.:-]+)`)
 
 // ParseStreamLine converts a single NDJSON line from
 // `claude -p --output-format stream-json --verbose` into zero or more normalized agent.Events.
@@ -108,12 +119,21 @@ func ParseStreamLine(line []byte) ([]agent.Event, error) {
 		var events []agent.Event
 		for _, block := range msg.Content {
 			if block.Type == "tool_result" {
-				events = append(events, agent.Event{
-					Kind:      agent.EventToolResult,
-					SessionID: rl.SessionID,
-					ToolID:    block.ToolUseID,
-					Text:      extractToolResultText(block.Content),
-				})
+				resText := extractToolResultText(block.Content)
+				ev := agent.Event{
+					Kind:        agent.EventToolResult,
+					SessionID:   rl.SessionID,
+					ToolID:      block.ToolUseID,
+					Text:        resText,
+					ToolIsError: block.IsError,
+				}
+				if toolName := detectPermissionDenialTool(resText); toolName != "" {
+					ev.PermissionDenials = []agent.PermissionDenial{{
+						ToolName:  toolName,
+						ToolUseID: block.ToolUseID,
+					}}
+				}
+				events = append(events, ev)
 			}
 		}
 		return events, nil
@@ -130,6 +150,16 @@ func ParseStreamLine(line []byte) ([]agent.Event, error) {
 			ev.TokensIn = rl.Usage.InputTokens
 			ev.TokensOut = rl.Usage.OutputTokens
 		}
+		for _, pd := range rl.PermissionDenials {
+			if strings.TrimSpace(pd.ToolName) == "" {
+				continue
+			}
+			ev.PermissionDenials = append(ev.PermissionDenials, agent.PermissionDenial{
+				ToolName:  strings.TrimSpace(pd.ToolName),
+				ToolUseID: pd.ToolUseID,
+				ToolInput: summarizeToolInput(pd.ToolInput),
+			})
+		}
 		if rl.IsError {
 			ev.Kind = agent.EventError
 			ev.Err = fmt.Errorf("%s", rl.Result)
@@ -139,6 +169,17 @@ func ParseStreamLine(line []byte) ([]agent.Event, error) {
 	default:
 		return nil, nil
 	}
+}
+
+func detectPermissionDenialTool(text string) string {
+	lower := strings.ToLower(text)
+	if !strings.Contains(lower, "haven't granted") && !strings.Contains(lower, "not granted") && !strings.Contains(lower, "permission") {
+		return ""
+	}
+	if m := permDenialTextRegex.FindStringSubmatch(text); len(m) >= 2 {
+		return strings.TrimSpace(m[1])
+	}
+	return ""
 }
 
 func summarizeToolInput(raw json.RawMessage) string {

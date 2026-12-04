@@ -53,14 +53,7 @@ func (p *Provider) AuthStatus() AuthKind {
 	return CheckAuth(bin, p.vault)
 }
 
-// Send executes a single turn against `claude -p --output-format stream-json --verbose`
-// and streams normalized events over the returned channel.
-func (p *Provider) Send(ctx context.Context, prompt string, opts agent.SendOptions) (<-chan agent.Event, error) {
-	binPath, ok := p.Available()
-	if !ok {
-		return nil, fmt.Errorf("CLI do Claude Code não encontrado. Instale (`npm i -g @anthropic-ai/claude-code`) ou configure o caminho em Configurações")
-	}
-
+func buildArgs(prompt string, opts agent.SendOptions) []string {
 	args := []string{
 		"-p", prompt,
 		"--output-format", "stream-json",
@@ -75,6 +68,34 @@ func (p *Provider) Send(ctx context.Context, prompt string, opts agent.SendOptio
 	if opts.Mode != "" && opts.Mode != "default" {
 		args = append(args, "--permission-mode", opts.Mode)
 	}
+	if opts.Mode != "bypassPermissions" && len(opts.AllowedTools) > 0 {
+		seen := make(map[string]bool, len(opts.AllowedTools))
+		var tools []string
+		for _, t := range opts.AllowedTools {
+			t = strings.TrimSpace(t)
+			if t == "" || seen[t] {
+				continue
+			}
+			seen[t] = true
+			tools = append(tools, t)
+		}
+		if len(tools) > 0 {
+			// Single comma-separated argument works reliably on both Linux and Windows (including claude.cmd).
+			args = append(args, "--allowedTools", strings.Join(tools, ","))
+		}
+	}
+	return args
+}
+
+// Send executes a single turn against `claude -p --output-format stream-json --verbose`
+// and streams normalized events over the returned channel.
+func (p *Provider) Send(ctx context.Context, prompt string, opts agent.SendOptions) (<-chan agent.Event, error) {
+	binPath, ok := p.Available()
+	if !ok {
+		return nil, fmt.Errorf("CLI do Claude Code não encontrado. Instale (`npm i -g @anthropic-ai/claude-code`) ou configure o caminho em Configurações")
+	}
+
+	args := buildArgs(prompt, opts)
 
 	cmd := exec.Command(binPath, args...)
 	configureCmd(cmd)
