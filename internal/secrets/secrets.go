@@ -31,8 +31,8 @@ type Vault struct {
 	mu           sync.RWMutex
 	fallbackPath string
 	backend      string
-	cached       bool
-	cachedKey    string
+	cache        map[string]string
+	cachedKeys   map[string]bool
 }
 
 var errKeyringTimeout = errors.New("os keyring timeout")
@@ -89,7 +89,23 @@ func New() *Vault {
 	return &Vault{
 		fallbackPath: filepath.Join(cfgDir, "go-agents-go", "secrets.enc"),
 		backend:      "Cofre do SO (Keyring)",
+		cache:        make(map[string]string),
+		cachedKeys:   make(map[string]bool),
 	}
+}
+
+func (v *Vault) ensureMapsLocked() {
+	if v.cache == nil {
+		v.cache = make(map[string]string)
+	}
+	if v.cachedKeys == nil {
+		v.cachedKeys = make(map[string]bool)
+	}
+}
+
+// SSHPasswordKey returns the vault key used for a remote SSH project's password or key passphrase.
+func SSHPasswordKey(projectID string) string {
+	return "ssh_secret_" + projectID
 }
 
 func (v *Vault) BackendName() string {
@@ -98,49 +114,75 @@ func (v *Vault) BackendName() string {
 	return v.backend
 }
 
-// SetAPIKey saves the Anthropic API key securely (never in plain JSON).
-func (v *Vault) SetAPIKey(key string) error {
-	key = strings.TrimSpace(key)
-	if key == "" {
-		return v.DeleteAPIKey()
+// SetSecret saves a named secret securely in the OS keyring or encrypted 0600 fallback file.
+func (v *Vault) SetSecret(name, value string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return fmt.Errorf("empty secret name")
 	}
-	if err := keyringSetWithTimeout(serviceName, accountKey, key); err == nil {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return v.DeleteSecret(name)
+	}
+	if err := keyringSetWithTimeout(serviceName, name, value); err == nil {
 		v.mu.Lock()
+		v.ensureMapsLocked()
 		v.backend = "Cofre do SO (Keyring)"
-		v.cached = true
-		v.cachedKey = key
+		v.cache[name] = value
+		v.cachedKeys[name] = true
 		v.mu.Unlock()
-		_ = os.Remove(v.fallbackPath)
+		// Clean up this key from fallback file if it existed there previously.
+		if m, ferr := v.readFallback(); ferr == nil {
+			if _, ok := m[name]; ok {
+				delete(m, name)
+				if len(m) == 0 {
+					_ = os.Remove(v.fallbackPath)
+				} else {
+					_ = v.writeFallback(m)
+				}
+			}
+		}
 		return nil
 	}
 	// Fallback to encrypted 0600 file when OS keyring daemon is unavailable or timed out.
-	if err := v.writeFallback(map[string]string{accountKey: key}); err != nil {
+	m, err := v.readFallback()
+	if err != nil {
+		m = make(map[string]string)
+	}
+	m[name] = value
+	if err := v.writeFallback(m); err != nil {
 		return err
 	}
 	v.mu.Lock()
+	v.ensureMapsLocked()
 	v.backend = "Arquivo criptografado (0600)"
-	v.cached = true
-	v.cachedKey = key
+	v.cache[name] = value
+	v.cachedKeys[name] = true
 	v.mu.Unlock()
 	return nil
 }
 
-// GetAPIKey retrieves the stored API key, or ("", nil) if not configured.
-func (v *Vault) GetAPIKey() (string, error) {
+// GetSecret retrieves a named secret, or ("", nil) if not configured.
+func (v *Vault) GetSecret(name string) (string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "", nil
+	}
 	v.mu.RLock()
-	if v.cached {
-		k := v.cachedKey
+	if v.cachedKeys != nil && v.cachedKeys[name] {
+		val := v.cache[name]
 		v.mu.RUnlock()
-		return k, nil
+		return val, nil
 	}
 	v.mu.RUnlock()
 
-	val, err := keyringGetWithTimeout(serviceName, accountKey)
+	val, err := keyringGetWithTimeout(serviceName, name)
 	if err == nil && val != "" {
 		v.mu.Lock()
+		v.ensureMapsLocked()
 		v.backend = "Cofre do SO (Keyring)"
-		v.cached = true
-		v.cachedKey = val
+		v.cache[name] = val
+		v.cachedKeys[name] = true
 		v.mu.Unlock()
 		return val, nil
 	}
@@ -148,51 +190,84 @@ func (v *Vault) GetAPIKey() (string, error) {
 		// Keyring might be unavailable or timed out; try encrypted fallback.
 		m, ferr := v.readFallback()
 		if ferr == nil {
-			if k := m[accountKey]; k != "" {
+			if k := m[name]; k != "" {
 				v.mu.Lock()
+				v.ensureMapsLocked()
 				v.backend = "Arquivo criptografado (0600)"
-				v.cached = true
-				v.cachedKey = k
+				v.cache[name] = k
+				v.cachedKeys[name] = true
 				v.mu.Unlock()
 				return k, nil
 			}
 		}
 		v.mu.Lock()
+		v.ensureMapsLocked()
 		v.backend = "Arquivo criptografado (0600)"
-		v.cached = true
-		v.cachedKey = ""
+		v.cache[name] = ""
+		v.cachedKeys[name] = true
 		v.mu.Unlock()
 		return "", nil
 	}
 	// Also check fallback in case keyring was previously unavailable.
 	if m, ferr := v.readFallback(); ferr == nil {
-		if k := m[accountKey]; k != "" {
+		if k := m[name]; k != "" {
 			v.mu.Lock()
+			v.ensureMapsLocked()
 			v.backend = "Arquivo criptografado (0600)"
-			v.cached = true
-			v.cachedKey = k
+			v.cache[name] = k
+			v.cachedKeys[name] = true
 			v.mu.Unlock()
 			return k, nil
 		}
 	}
 	v.mu.Lock()
-	v.cached = true
-	v.cachedKey = ""
+	v.ensureMapsLocked()
+	v.cache[name] = ""
+	v.cachedKeys[name] = true
 	v.mu.Unlock()
 	return "", nil
 }
 
-// DeleteAPIKey removes the stored API key from both keyring and fallback file.
-func (v *Vault) DeleteAPIKey() error {
-	_ = keyringDeleteWithTimeout(serviceName, accountKey)
+// DeleteSecret removes a named secret from both keyring and fallback file.
+func (v *Vault) DeleteSecret(name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil
+	}
+	_ = keyringDeleteWithTimeout(serviceName, name)
 	v.mu.Lock()
-	v.cached = true
-	v.cachedKey = ""
+	v.ensureMapsLocked()
+	v.cache[name] = ""
+	v.cachedKeys[name] = true
 	v.mu.Unlock()
-	if err := os.Remove(v.fallbackPath); err != nil && !os.IsNotExist(err) {
-		return err
+	if m, err := v.readFallback(); err == nil {
+		if _, ok := m[name]; ok {
+			delete(m, name)
+			if len(m) == 0 {
+				if remErr := os.Remove(v.fallbackPath); remErr != nil && !os.IsNotExist(remErr) {
+					return remErr
+				}
+			} else {
+				return v.writeFallback(m)
+			}
+		}
 	}
 	return nil
+}
+
+// SetAPIKey saves the Anthropic API key securely (never in plain JSON).
+func (v *Vault) SetAPIKey(key string) error {
+	return v.SetSecret(accountKey, key)
+}
+
+// GetAPIKey retrieves the stored API key, or ("", nil) if not configured.
+func (v *Vault) GetAPIKey() (string, error) {
+	return v.GetSecret(accountKey)
+}
+
+// DeleteAPIKey removes the stored API key from both keyring and fallback file.
+func (v *Vault) DeleteAPIKey() error {
+	return v.DeleteSecret(accountKey)
 }
 
 func (v *Vault) deriveKey() []byte {

@@ -68,6 +68,12 @@ func buildArgs(prompt string, opts agent.SendOptions) []string {
 	if opts.Mode != "" && opts.Mode != "default" {
 		args = append(args, "--permission-mode", opts.Mode)
 	}
+	if opts.MCPConfigPath != "" {
+		args = append(args, "--mcp-config", opts.MCPConfigPath)
+	}
+	if opts.AppendSystemPrompt != "" {
+		args = append(args, "--append-system-prompt", opts.AppendSystemPrompt)
+	}
 	if opts.Mode != "bypassPermissions" && len(opts.AllowedTools) > 0 {
 		seen := make(map[string]bool, len(opts.AllowedTools))
 		var tools []string

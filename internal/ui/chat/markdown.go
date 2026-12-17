@@ -4,10 +4,12 @@ import (
 	"image/color"
 	"regexp"
 	"strings"
+	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
@@ -172,7 +174,7 @@ func (f *flowWrapLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
 	}
 }
 
-// --- Markdown Block Splitter (Prose, Tables, Fenced Code Blocks) ---
+// --- Markdown Block Splitter (Headings, Prose, Lists, Quotes, Rules, Tables, Code) ---
 
 type mdBlockKind int
 
@@ -180,20 +182,39 @@ const (
 	mdBlockProse mdBlockKind = iota
 	mdBlockTable
 	mdBlockCode
+	mdBlockHeading
+	mdBlockList
+	mdBlockQuote
+	mdBlockRule
 )
+
+type mdListItem struct {
+	Marker string // "•" or "1."
+	Indent int    // nesting depth (0, 1, 2...)
+	Text   string
+}
 
 type mdBlock struct {
 	Kind    mdBlockKind
+	Level   int // 1..4 for headings
 	Text    string
 	Lang    string
 	Headers []string
 	Rows    [][]string
+	Items   []mdListItem
 }
 
-var tableSepCellRegex = regexp.MustCompile(`^:?-{3,}:?$`)
+var (
+	tableSepCellRegex = regexp.MustCompile(`^:?-{3,}:?$`)
+	headingRegex      = regexp.MustCompile(`^(#{1,4})\s+(.+)$`)
+	unorderedListRe   = regexp.MustCompile(`^(\s*)[-*+]\s+(.+)$`)
+	orderedListRe     = regexp.MustCompile(`^(\s*)(\d+[.)])\s+(.+)$`)
+	hrRegex           = regexp.MustCompile(`^\s*([-*_]\s*){3,}$`)
+)
 
-// parseMarkdownBlocks splits markdown into prose, GFM pipe tables, and fenced code blocks
-// so tables and code blocks can be rendered responsively without clipping or width blowouts.
+// parseMarkdownBlocks splits markdown into editorial blocks (headings, prose, lists,
+// blockquotes, horizontal rules, GFM tables, and fenced code blocks) so every element
+// renders with clean hierarchy, hanging indents, and zero clipping.
 func parseMarkdownBlocks(md string) []mdBlock {
 	md = strings.ReplaceAll(md, "\r\n", "\n")
 	lines := strings.Split(md, "\n")
@@ -210,7 +231,15 @@ func parseMarkdownBlocks(md string) []mdBlock {
 
 	i := 0
 	for i < len(lines) {
-		trimmed := strings.TrimSpace(lines[i])
+		raw := lines[i]
+		trimmed := strings.TrimSpace(raw)
+
+		// Blank line splits paragraphs cleanly for editorial vertical rhythm.
+		if trimmed == "" {
+			flushProse()
+			i++
+			continue
+		}
 
 		// Fenced code block (``` or ~~~)
 		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
@@ -235,6 +264,45 @@ func parseMarkdownBlocks(md string) []mdBlock {
 			continue
 		}
 
+		// Heading (# .. ####)
+		if m := headingRegex.FindStringSubmatch(trimmed); len(m) == 3 {
+			flushProse()
+			blocks = append(blocks, mdBlock{
+				Kind:  mdBlockHeading,
+				Level: len(m[1]),
+				Text:  strings.TrimSpace(strings.TrimRight(m[2], "#")),
+			})
+			i++
+			continue
+		}
+
+		// Horizontal rule (---, ***, ___)
+		if hrRegex.MatchString(raw) {
+			flushProse()
+			blocks = append(blocks, mdBlock{Kind: mdBlockRule})
+			i++
+			continue
+		}
+
+		// Blockquote (> ...)
+		if strings.HasPrefix(trimmed, ">") {
+			flushProse()
+			var qLines []string
+			for i < len(lines) {
+				t := strings.TrimSpace(lines[i])
+				if !strings.HasPrefix(t, ">") {
+					break
+				}
+				qLines = append(qLines, strings.TrimSpace(strings.TrimPrefix(t, ">")))
+				i++
+			}
+			blocks = append(blocks, mdBlock{
+				Kind: mdBlockQuote,
+				Text: strings.Join(qLines, "\n"),
+			})
+			continue
+		}
+
 		// GFM pipe table: header row followed by separator row (`| --- | --- |`)
 		if i+1 < len(lines) && isTableRow(lines[i]) && isTableSeparator(lines[i+1]) {
 			flushProse()
@@ -254,11 +322,57 @@ func parseMarkdownBlocks(md string) []mdBlock {
 			continue
 		}
 
-		proseBuf = append(proseBuf, lines[i])
+		// Bullet or numbered list block
+		if item, ok := parseListLine(raw); ok {
+			flushProse()
+			items := []mdListItem{item}
+			i++
+			for i < len(lines) {
+				if nextItem, ok := parseListLine(lines[i]); ok {
+					items = append(items, nextItem)
+					i++
+					continue
+				}
+				// Indented continuation line belongs to previous list item.
+				if strings.TrimSpace(lines[i]) != "" && (strings.HasPrefix(lines[i], "  ") || strings.HasPrefix(lines[i], "\t")) {
+					items[len(items)-1].Text += " " + strings.TrimSpace(lines[i])
+					i++
+					continue
+				}
+				break
+			}
+			blocks = append(blocks, mdBlock{
+				Kind:  mdBlockList,
+				Items: items,
+			})
+			continue
+		}
+
+		proseBuf = append(proseBuf, raw)
 		i++
 	}
 	flushProse()
 	return blocks
+}
+
+func parseListLine(line string) (mdListItem, bool) {
+	if m := unorderedListRe.FindStringSubmatch(line); len(m) == 3 {
+		spaces := len(strings.ReplaceAll(m[1], "\t", "  "))
+		return mdListItem{
+			Marker: "•",
+			Indent: spaces / 2,
+			Text:   strings.TrimSpace(m[2]),
+		}, true
+	}
+	if m := orderedListRe.FindStringSubmatch(line); len(m) == 4 {
+		spaces := len(strings.ReplaceAll(m[1], "\t", "  "))
+		return mdListItem{
+			Marker: m[2],
+			Indent: spaces / 2,
+			Text:   strings.TrimSpace(m[3]),
+		}, true
+	}
+	return mdListItem{}, false
 }
 
 func isTableRow(line string) bool {
@@ -301,42 +415,169 @@ func splitTableCells(line string) []string {
 }
 
 // buildMarkdownBody renders a markdown string into a width-fitting vertical container
-// with proper wrapping prose, responsive tables, and horizontally scrollable code blocks.
+// with editorial typography, hanging-indent lists, responsive tables, and elevated code cards.
 func buildMarkdownBody(md string) fyne.CanvasObject {
+	return buildMarkdownBodyWithWindow(md, nil)
+}
+
+func buildMarkdownBodyWithWindow(md string, win fyne.Window) fyne.CanvasObject {
 	blocks := parseMarkdownBlocks(md)
 	if len(blocks) == 0 {
-		rt := widget.NewRichTextFromMarkdown(md)
-		rt.Wrapping = fyne.TextWrapWord
-		return rt
-	}
-	if len(blocks) == 1 && blocks[0].Kind == mdBlockProse {
-		rt := widget.NewRichTextFromMarkdown(blocks[0].Text)
-		rt.Wrapping = fyne.TextWrapWord
-		return rt
+		return newEditorialRichText(md)
 	}
 
 	objs := make([]fyne.CanvasObject, 0, len(blocks))
-	for _, b := range blocks {
+	for idx, b := range blocks {
 		switch b.Kind {
+		case mdBlockHeading:
+			objs = append(objs, buildHeadingBlock(b.Level, b.Text, idx > 0))
 		case mdBlockProse:
-			rt := widget.NewRichTextFromMarkdown(b.Text)
-			rt.Wrapping = fyne.TextWrapWord
-			objs = append(objs, rt)
+			objs = append(objs, newEditorialRichText(b.Text))
+		case mdBlockList:
+			objs = append(objs, buildListBlock(b.Items))
+		case mdBlockQuote:
+			objs = append(objs, buildQuoteBlock(b.Text))
+		case mdBlockRule:
+			objs = append(objs, buildRuleBlock())
 		case mdBlockTable:
 			objs = append(objs, buildResponsiveTable(b.Headers, b.Rows))
 		case mdBlockCode:
-			objs = append(objs, buildCodeBlockCard(b.Lang, b.Text))
+			objs = append(objs, buildCodeBlockCard(b.Lang, b.Text, win))
 		}
 	}
-	return newFitWidthVBox(6, nil, objs...)
+	return newFitWidthVBox(10, nil, objs...)
 }
 
-// buildCodeBlockCard renders a fenced code block inside a styled dark card with
-// horizontal scrolling so long lines never overflow or clip the chat layout.
-func buildCodeBlockCard(lang, code string) fyne.CanvasObject {
+func newEditorialRichText(md string) *widget.RichText {
+	rt := widget.NewRichTextFromMarkdown(md)
+	rt.Wrapping = fyne.TextWrapWord
+	styleEditorialSegments(rt.Segments)
+	rt.Refresh()
+	return rt
+}
+
+func styleEditorialSegments(segs []widget.RichTextSegment) {
+	for _, seg := range segs {
+		switch s := seg.(type) {
+		case *widget.TextSegment:
+			if s.Style.TextStyle.Monospace {
+				s.Style.ColorName = uitheme.ColorNameInlineCode
+				// Subtle non-breaking spaces make inline code stand out like a pill.
+				if s.Text != "" && !strings.HasPrefix(s.Text, "\u00A0") {
+					s.Text = "\u00A0" + s.Text + "\u00A0"
+				}
+			} else if s.Style.TextStyle.Bold {
+				s.Style.ColorName = theme.ColorNameForeground
+			} else if s.Style.ColorName == "" || s.Style.ColorName == theme.ColorNameForeground {
+				s.Style.ColorName = uitheme.ColorNameBodyText
+			}
+		case *widget.ParagraphSegment:
+			styleEditorialSegments(s.Texts)
+		case *widget.ListSegment:
+			styleEditorialSegments(s.Items)
+		}
+	}
+}
+
+func buildHeadingBlock(level int, text string, addTopSpace bool) fyne.CanvasObject {
+	sizeName := theme.SizeNameSubHeadingText
+	topGap := float32(8)
+	switch level {
+	case 1, 2:
+		sizeName = theme.SizeNameHeadingText
+		topGap = 14
+	case 3:
+		sizeName = theme.SizeNameSubHeadingText
+		topGap = 10
+	default:
+		sizeName = theme.SizeNameText
+		topGap = 8
+	}
+
+	// Render heading with wrapping RichText so long headings never clip on narrow panes.
+	clean := strings.TrimSpace(text)
+	clean = strings.TrimPrefix(clean, "**")
+	clean = strings.TrimSuffix(clean, "**")
+	rt := widget.NewRichText(&widget.TextSegment{
+		Text: clean,
+		Style: widget.RichTextStyle{
+			ColorName: theme.ColorNameForeground,
+			SizeName:  sizeName,
+			TextStyle: fyne.TextStyle{Bold: true},
+		},
+	})
+	rt.Wrapping = fyne.TextWrapWord
+
+	if !addTopSpace {
+		return rt
+	}
+	spacer := canvas.NewRectangle(color.Transparent)
+	spacer.SetMinSize(fyne.NewSize(1, topGap))
+	return newFitWidthVBox(0, nil, spacer, rt)
+}
+
+func buildListBlock(items []mdListItem) fyne.CanvasObject {
+	rows := make([]fyne.CanvasObject, 0, len(items))
+	for _, it := range items {
+		indentPx := float32(8 + it.Indent*16)
+		if indentPx > 56 {
+			indentPx = 56
+		}
+		padLeft := canvas.NewRectangle(color.Transparent)
+		padLeft.SetMinSize(fyne.NewSize(indentPx, 1))
+
+		markerTxt := canvas.NewText(it.Marker, uitheme.Muted)
+		markerTxt.TextSize = uitheme.FontSizeUI
+		markerTxt.TextStyle = fyne.TextStyle{Bold: true}
+		markerWrap := container.NewVBox(
+			makeVSpacer(4),
+			markerTxt,
+		)
+
+		markerGap := canvas.NewRectangle(color.Transparent)
+		markerGap.SetMinSize(fyne.NewSize(6, 1))
+
+		leading := container.NewHBox(padLeft, markerWrap, markerGap)
+		itemRT := newEditorialRichText(it.Text)
+
+		row := container.NewBorder(nil, nil, leading, nil, itemRT)
+		rows = append(rows, row)
+	}
+	return newFitWidthVBox(3, nil, rows...)
+}
+
+func buildQuoteBlock(text string) fyne.CanvasObject {
+	bar := canvas.NewRectangle(uitheme.Primary)
+	bar.SetMinSize(fyne.NewSize(3, 16))
+	bar.CornerRadius = 2
+
+	rt := newEditorialRichText(text)
+	bg := canvas.NewRectangle(uitheme.Surface)
+	bg.CornerRadius = 6
+
+	inner := container.NewBorder(nil, nil, bar, nil, container.NewPadded(rt))
+	return container.NewStack(bg, inner)
+}
+
+func buildRuleBlock() fyne.CanvasObject {
+	line := canvas.NewRectangle(uitheme.Border)
+	line.SetMinSize(fyne.NewSize(1, 1))
+	return newFitWidthVBox(0, nil, makeVSpacer(4), line, makeVSpacer(4))
+}
+
+func makeVSpacer(h float32) fyne.CanvasObject {
+	r := canvas.NewRectangle(color.Transparent)
+	r.SetMinSize(fyne.NewSize(1, h))
+	return r
+}
+
+// buildCodeBlockCard renders a fenced code block (or ASCII tree) inside a clean elevated
+// charcoal container with horizontal scrolling and a one-click Copy button.
+func buildCodeBlockCard(lang, code string, win fyne.Window) fyne.CanvasObject {
 	codeTxt := widget.NewRichText(&widget.TextSegment{
 		Text: code,
 		Style: widget.RichTextStyle{
+			ColorName: uitheme.ColorNameBodyText,
 			TextStyle: fyne.TextStyle{Monospace: true},
 			SizeName:  theme.SizeNameText,
 		},
@@ -348,15 +589,42 @@ func buildCodeBlockCard(lang, code string) fyne.CanvasObject {
 	hScroll.SetMinSize(fyne.NewSize(0, codeTxt.MinSize().Height+theme.Padding()*2+14))
 
 	var content fyne.CanvasObject = hScroll
-	if lang != "" {
-		hdr := canvas.NewText(strings.ToUpper(lang), uitheme.Muted)
-		hdr.TextSize = uitheme.FontSizeCode - 1.5
-		hdr.TextStyle = fyne.TextStyle{Bold: true, Monospace: true}
-		content = newFitWidthVBox(2, nil, hdr, hScroll)
+	if lang != "" || win != nil {
+		var left fyne.CanvasObject
+		if lang != "" {
+			hdr := canvas.NewText(strings.ToUpper(lang), uitheme.Muted)
+			hdr.TextSize = uitheme.FontSizeCode - 1.5
+			hdr.TextStyle = fyne.TextStyle{Bold: true, Monospace: true}
+			left = hdr
+		} else {
+			left = layout.NewSpacer()
+		}
+
+		var right fyne.CanvasObject
+		if win != nil {
+			codeCopy := code
+			var copyBtn *widget.Button
+			copyBtn = widget.NewButton("Copiar", func() {
+				win.Clipboard().SetContent(codeCopy)
+				copyBtn.SetText("Copiado")
+				time.AfterFunc(1500*time.Millisecond, func() {
+					fyne.Do(func() {
+						copyBtn.SetText("Copiar")
+					})
+				})
+			})
+			copyBtn.Importance = widget.LowImportance
+			right = copyBtn
+		}
+
+		if lang != "" || right != nil {
+			topBar := container.NewBorder(nil, nil, left, right)
+			content = newFitWidthVBox(2, nil, topBar, hScroll)
+		}
 	}
 
-	bg := canvas.NewRectangle(uitheme.Bg)
-	bg.CornerRadius = 6
+	bg := canvas.NewRectangle(uitheme.CodeBg)
+	bg.CornerRadius = 8
 	bg.StrokeColor = uitheme.Border
 	bg.StrokeWidth = 1
 	return container.NewStack(bg, container.NewPadded(content))

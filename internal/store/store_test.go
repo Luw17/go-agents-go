@@ -44,3 +44,44 @@ func TestGroupsProjectsChatsCRUD(t *testing.T) {
 		t.Fatalf("expected 2 persisted projects, got %d", len(st2.Data.Projects))
 	}
 }
+
+func TestSSHProjectPersistence(t *testing.T) {
+	dir := t.TempDir()
+	stateFile := filepath.Join(dir, "state.json")
+
+	st, err := OpenAt(stateFile, "")
+	if err != nil {
+		t.Fatalf("OpenAt: %v", err)
+	}
+	g := st.AddGroup("Cliente VPN")
+	p := st.AddSSHProject("WP Staging", g.ID, SSHConfig{
+		Host:                "dev-staging",
+		Port:                2222,
+		User:                "deploy",
+		BasePath:            "/var/www/site",
+		WritePaths:          []string{"wp-content/plugins/meu-plugin", "  "},
+		AllowExec:           true,
+		RequireExecApproval: true,
+	})
+	if !p.IsRemote() {
+		t.Fatalf("expected IsRemote() == true")
+	}
+	if len(p.SSH.WritePaths) != 1 || p.SSH.WritePaths[0] != "wp-content/plugins/meu-plugin" {
+		t.Fatalf("unexpected write paths: %#v", p.SSH.WritePaths)
+	}
+	if err := st.Save(); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	st2, err := OpenAt(stateFile, "")
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	got := st2.FindProject(p.ID)
+	if got == nil || !got.IsRemote() {
+		t.Fatalf("reopened project missing or not remote: %+v", got)
+	}
+	if got.SSH.Host != "dev-staging" || got.SSH.Port != 2222 || got.SSH.BasePath != "/var/www/site" {
+		t.Fatalf("unexpected SSH config after reload: %+v", got.SSH)
+	}
+}

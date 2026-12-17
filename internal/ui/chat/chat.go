@@ -7,11 +7,14 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/driver/desktop"
+	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
@@ -21,19 +24,56 @@ import (
 	uitheme "go-agents-go/internal/ui/theme"
 )
 
-// pasteAwareEntry extends widget.Entry to intercept Ctrl+V for clipboard images and files
-// while keeping standard text paste working normally.
+// pasteAwareEntry extends widget.Entry to:
+// - send on Enter, insert newline on Shift+Enter
+// - intercept Ctrl+V for clipboard images and files while keeping normal text paste
 type pasteAwareEntry struct {
 	widget.Entry
 	onPasteAttachments func([]string)
+	onSubmit           func()
+	shiftHeld          bool
 }
 
-func newPasteAwareEntry(onPaste func([]string)) *pasteAwareEntry {
-	e := &pasteAwareEntry{onPasteAttachments: onPaste}
+func newPasteAwareEntry(onPaste func([]string), onSubmit func()) *pasteAwareEntry {
+	e := &pasteAwareEntry{
+		onPasteAttachments: onPaste,
+		onSubmit:           onSubmit,
+	}
 	e.MultiLine = true
 	e.Wrapping = fyne.TextWrapWord
 	e.ExtendBaseWidget(e)
 	return e
+}
+
+func (e *pasteAwareEntry) KeyDown(ev *fyne.KeyEvent) {
+	if ev.Name == desktop.KeyShiftLeft || ev.Name == desktop.KeyShiftRight {
+		e.shiftHeld = true
+	}
+	e.Entry.KeyDown(ev)
+}
+
+func (e *pasteAwareEntry) KeyUp(ev *fyne.KeyEvent) {
+	if ev.Name == desktop.KeyShiftLeft || ev.Name == desktop.KeyShiftRight {
+		e.shiftHeld = false
+	}
+	e.Entry.KeyUp(ev)
+}
+
+func (e *pasteAwareEntry) FocusLost() {
+	e.shiftHeld = false
+	e.Entry.FocusLost()
+}
+
+func (e *pasteAwareEntry) TypedKey(ev *fyne.KeyEvent) {
+	if ev.Name == fyne.KeyReturn || ev.Name == fyne.KeyEnter {
+		if !e.shiftHeld {
+			if e.onSubmit != nil {
+				e.onSubmit()
+			}
+			return
+		}
+	}
+	e.Entry.TypedKey(ev)
 }
 
 func (e *pasteAwareEntry) TypedShortcut(s fyne.Shortcut) {
@@ -72,9 +112,14 @@ type Panel struct {
 	attachBox   *fyne.Container
 	pendingAtts []string
 
-	activeWorkDir string
-	showingEmpty  bool
-	streaming     bool
+	activeWorkDir   string
+	activeIsRemote  bool
+	showingEmpty    bool
+	streaming       bool
+	stickToBottom   bool
+	scrollBottomBox fyne.CanvasObject
+	scrollBtnRect   *canvas.Rectangle
+	composerRect    *canvas.Rectangle
 
 	// Live streaming references
 	liveThinkLabel *widget.Label
@@ -84,24 +129,79 @@ type Panel struct {
 	liveBodyRT     *widget.RichText
 	liveFilesBox   *fyne.Container
 	liveMetaTxt    *canvas.Text
+	liveRawText    string
 	permCard       fyne.CanvasObject
 }
 
 func New(win fyne.Window, cb Callbacks) *Panel {
-	p := &Panel{win: win, cb: cb}
+	p := &Panel{win: win, cb: cb, stickToBottom: true}
 
 	p.list = newFitWidthVBox(theme.Padding()*2, func() {
 		if p.scroll != nil {
 			p.scroll.Refresh()
+			if p.stickToBottom {
+				p.scroll.ScrollToBottom()
+			}
+			p.updateScrollBottomVisibility()
 		}
 	})
 	p.scroll = container.NewVScroll(container.NewPadded(p.list))
+	p.scroll.OnScrolled = func(_ fyne.Position) {
+		p.updateScrollBottomVisibility()
+	}
+
+	scrollBtn := widget.NewButton("↓ Mais recente", func() {
+		p.stickToBottom = true
+		p.scroll.ScrollToBottom()
+		if p.scrollBottomBox != nil {
+			p.scrollBottomBox.Hide()
+		}
+	})
+	scrollBtn.Importance = widget.HighImportance
+	p.scrollBtnRect = canvas.NewRectangle(uitheme.CardElevated)
+	p.scrollBtnRect.StrokeColor = uitheme.BorderAccent
+	p.scrollBtnRect.StrokeWidth = 1
+	p.scrollBtnRect.CornerRadius = 7
+	p.scrollBottomBox = container.NewPadded(container.NewStack(p.scrollBtnRect, container.NewPadded(scrollBtn)))
+	p.scrollBottomBox.Hide()
+
+	scrollOverlay := container.NewVBox(
+		layout.NewSpacer(),
+		container.NewHBox(layout.NewSpacer(), p.scrollBottomBox),
+	)
+	timelineStack := container.NewStack(p.scroll, scrollOverlay)
+
+	submitPrompt := func() {
+		if p.streaming {
+			return
+		}
+		text := strings.TrimSpace(p.promptEntry.Text)
+		if text == "" && len(p.pendingAtts) == 0 {
+			return
+		}
+		if text == "" {
+			text = "Analise os arquivos/imagens anexados."
+		}
+		atts := append([]string(nil), p.pendingAtts...)
+		p.promptEntry.SetText("")
+		p.pendingAtts = nil
+		p.renderPendingAttachments()
+
+		model := p.modelSelect.Selected
+		if model == "Padrão" {
+			model = ""
+		}
+		p.stickToBottom = true
+		if p.cb.OnSend != nil {
+			p.cb.OnSend(text, mapMode(p.modeSelect.Selected), model, atts)
+		}
+	}
 
 	p.promptEntry = newPasteAwareEntry(func(paths []string) {
 		p.addAttachments(paths)
-	})
-	p.promptEntry.SetPlaceHolder("Pergunte ao Claude Code... (Ctrl+V cola texto, prints ou arquivos)")
-	p.promptEntry.SetMinRowsVisible(3)
+	}, submitPrompt)
+	p.promptEntry.SetPlaceHolder("Pergunte ao Claude Code... (Enter envia • Shift+Enter nova linha • Ctrl+V cola prints/arquivos)")
+	p.promptEntry.SetMinRowsVisible(5)
 
 	p.attachBox = newFitWidthVBox(4, nil)
 	p.attachBox.Hide()
@@ -126,25 +226,7 @@ func New(win fyne.Window, cb Callbacks) *Panel {
 			}
 			return
 		}
-		text := strings.TrimSpace(p.promptEntry.Text)
-		if text == "" && len(p.pendingAtts) == 0 {
-			return
-		}
-		if text == "" {
-			text = "Analise os arquivos/imagens anexados."
-		}
-		atts := append([]string(nil), p.pendingAtts...)
-		p.promptEntry.SetText("")
-		p.pendingAtts = nil
-		p.renderPendingAttachments()
-
-		model := p.modelSelect.Selected
-		if model == "Padrão" {
-			model = ""
-		}
-		if p.cb.OnSend != nil {
-			p.cb.OnSend(text, mapMode(p.modeSelect.Selected), model, atts)
-		}
+		submitPrompt()
 	})
 	p.sendBtn.Importance = widget.HighImportance
 
@@ -155,19 +237,64 @@ func New(win fyne.Window, cb Callbacks) *Panel {
 		p.metaLabel,
 	)
 
-	composer := makeCard(uitheme.Surface, uitheme.Border, container.NewVBox(
+	p.composerRect = canvas.NewRectangle(uitheme.Surface)
+	p.composerRect.StrokeColor = uitheme.Border
+	p.composerRect.StrokeWidth = 1
+	p.composerRect.CornerRadius = 8
+	composer := container.NewStack(p.composerRect, container.NewPadded(container.NewVBox(
 		p.attachBox,
 		p.promptEntry,
 		toolbar,
-	))
+	)))
 
 	p.root = container.NewBorder(
 		nil,
 		container.NewPadded(composer),
 		nil, nil,
-		p.scroll,
+		timelineStack,
 	)
 	return p
+}
+
+// RefreshTheme updates custom surface rectangles when the user switches palettes live.
+func (p *Panel) RefreshTheme() {
+	if p.composerRect != nil {
+		p.composerRect.FillColor = uitheme.Surface
+		p.composerRect.StrokeColor = uitheme.Border
+		p.composerRect.Refresh()
+	}
+	if p.scrollBtnRect != nil {
+		p.scrollBtnRect.FillColor = uitheme.CardElevated
+		p.scrollBtnRect.StrokeColor = uitheme.BorderAccent
+		p.scrollBtnRect.Refresh()
+	}
+}
+
+func (p *Panel) updateScrollBottomVisibility() {
+	if p.scroll == nil || p.scrollBottomBox == nil || p.scroll.Content == nil {
+		return
+	}
+	viewH := p.scroll.Size().Height
+	contentH := p.scroll.Content.Size().Height
+	maxY := contentH - viewH
+	if maxY <= 40 {
+		p.stickToBottom = true
+		if p.scrollBottomBox.Visible() {
+			p.scrollBottomBox.Hide()
+		}
+		return
+	}
+	atBottom := p.scroll.Offset.Y >= maxY-64
+	p.stickToBottom = atBottom
+	if atBottom {
+		if p.scrollBottomBox.Visible() {
+			p.scrollBottomBox.Hide()
+		}
+	} else {
+		if !p.scrollBottomBox.Visible() {
+			p.scrollBottomBox.Show()
+		}
+	}
 }
 
 func (p *Panel) pickAttachmentFile() {
@@ -374,8 +501,14 @@ func (p *Panel) RenderChat(proj *store.Project, chat *store.Chat) {
 	}
 
 	p.activeWorkDir = proj.Path
-	p.promptEntry.SetPlaceHolder(fmt.Sprintf("Pergunte ao Claude Code em %s...", proj.Name))
+	p.activeIsRemote = proj.IsRemote()
+	p.promptEntry.SetPlaceHolder(fmt.Sprintf("Pergunte ao Claude Code em %s... (Enter envia • Shift+Enter nova linha)", proj.Name))
 	p.promptEntry.Refresh()
+
+	p.stickToBottom = true
+	if p.scrollBottomBox != nil {
+		p.scrollBottomBox.Hide()
+	}
 
 	if len(chat.Messages) == 0 {
 		p.list.Add(p.makeEmptyState(proj))
@@ -394,9 +527,10 @@ func (p *Panel) RenderChat(proj *store.Project, chat *store.Chat) {
 	p.list.Refresh()
 	p.scroll.Refresh()
 	p.scroll.ScrollToBottom()
+	p.updateScrollBottomVisibility()
 }
 
-// BeginLiveTurn clears any empty state card, appends the user message, and prepares a live assistant card.
+// BeginLiveTurn clears any empty state card, appends the user message, and prepares a live assistant section.
 func (p *Panel) BeginLiveTurn(userPrompt string, images []string) {
 	if p.showingEmpty {
 		p.list.Objects = nil
@@ -404,9 +538,8 @@ func (p *Panel) BeginLiveTurn(userPrompt string, images []string) {
 	}
 	p.list.Add(p.makeUserCard(userPrompt, images))
 
-	hdr := canvas.NewText("CLAUDE CODE", uitheme.Primary)
-	hdr.TextSize = uitheme.FontSizeUI - 2.5
-	hdr.TextStyle = fyne.TextStyle{Bold: true}
+	p.liveRawText = ""
+	hdr := p.makeAssistantHeader(func() string { return p.liveRawText })
 
 	p.liveThinkLabel = widget.NewLabel("")
 	p.liveThinkLabel.Wrapping = fyne.TextWrapWord
@@ -416,8 +549,7 @@ func (p *Panel) BeginLiveTurn(userPrompt string, images []string) {
 	p.liveToolsAcc = widget.NewAccordion()
 	p.liveToolsAcc.Hide()
 
-	p.liveBodyRT = widget.NewRichTextFromMarkdown("_Conectando ao Claude Code..._")
-	p.liveBodyRT.Wrapping = fyne.TextWrapWord
+	p.liveBodyRT = newEditorialRichText("_Conectando ao Claude Code..._")
 	p.liveBodyBox = newFitWidthVBox(4, nil, p.liveBodyRT)
 
 	p.liveFilesBox = newFitWidthVBox(4, nil)
@@ -428,7 +560,7 @@ func (p *Panel) BeginLiveTurn(userPrompt string, images []string) {
 
 	p.ClearPermissionPrompt()
 
-	p.list.Add(makeCard(uitheme.Surface, uitheme.Border, newFitWidthVBox(4, nil,
+	p.list.Add(makeEditorialAssistantContainer(newFitWidthVBox(8, nil,
 		hdr,
 		p.liveThinkAcc,
 		p.liveToolsAcc,
@@ -441,6 +573,13 @@ func (p *Panel) BeginLiveTurn(userPrompt string, images []string) {
 	p.scroll.ScrollToBottom()
 }
 
+func (p *Panel) followScrollIfSticky() {
+	if p.stickToBottom {
+		p.scroll.ScrollToBottom()
+	}
+	p.updateScrollBottomVisibility()
+}
+
 func (p *Panel) UpdateLiveThinking(thinking string) {
 	if p.liveThinkLabel == nil || thinking == "" {
 		return
@@ -449,7 +588,7 @@ func (p *Panel) UpdateLiveThinking(thinking string) {
 	p.liveThinkAcc.Show()
 	p.list.Refresh()
 	p.scroll.Refresh()
-	p.scroll.ScrollToBottom()
+	p.followScrollIfSticky()
 }
 
 func (p *Panel) AddLiveToolCall(tc store.ToolCallRecord) {
@@ -466,28 +605,19 @@ func (p *Panel) AddLiveToolCall(tc store.ToolCallRecord) {
 	p.liveToolsAcc.Show()
 	p.list.Refresh()
 	p.scroll.Refresh()
-	p.scroll.ScrollToBottom()
+	p.followScrollIfSticky()
 }
 
 func (p *Panel) UpdateLiveText(markdown string) {
-	if p.liveBodyBox == nil {
+	if p.liveBodyBox == nil || markdown == p.liveRawText {
 		return
 	}
-	// If markdown contains tables or fenced code blocks, render with our responsive block renderer;
-	// otherwise update the fast RichText in place during streaming.
-	if strings.Contains(markdown, "```") || strings.Contains(markdown, "~~~") || strings.Contains(markdown, "|") {
-		p.liveBodyBox.Objects = []fyne.CanvasObject{buildMarkdownBody(markdown)}
-		p.liveBodyBox.Refresh()
-	} else if p.liveBodyRT != nil {
-		if len(p.liveBodyBox.Objects) != 1 || p.liveBodyBox.Objects[0] != p.liveBodyRT {
-			p.liveBodyBox.Objects = []fyne.CanvasObject{p.liveBodyRT}
-		}
-		p.liveBodyRT.ParseMarkdown(markdown)
-		p.liveBodyBox.Refresh()
-	}
+	p.liveRawText = markdown
+	p.liveBodyBox.Objects = []fyne.CanvasObject{buildMarkdownBodyWithWindow(markdown, p.win)}
+	p.liveBodyBox.Refresh()
 	p.list.Refresh()
 	p.scroll.Refresh()
-	p.scroll.ScrollToBottom()
+	p.followScrollIfSticky()
 }
 
 // ClearPermissionPrompt removes any active tool-permission approval card from the timeline.
@@ -574,14 +704,14 @@ func (p *Panel) UpdateLiveFileLinks(text string, tools []store.ToolCallRecord) {
 	if p.liveFilesBox == nil {
 		return
 	}
-	files := extractProjectFiles(p.activeWorkDir, text, tools)
+	files := extractProjectFiles(p.activeWorkDir, p.activeIsRemote, text, tools)
 	if len(files) == 0 {
 		return
 	}
 	p.liveFilesBox.Objects = []fyne.CanvasObject{p.buildFileChipsRow(files)}
 	p.liveFilesBox.Show()
 	p.liveFilesBox.Refresh()
-	p.scroll.ScrollToBottom()
+	p.followScrollIfSticky()
 }
 
 func (p *Panel) SetLiveFooter(meta string) {
@@ -597,11 +727,19 @@ func (p *Panel) makeEmptyState(proj *store.Project) fyne.CanvasObject {
 	title.TextSize = uitheme.FontSizeUI + 5
 	title.TextStyle = fyne.TextStyle{Bold: true}
 
-	sub := widget.NewLabel(proj.Path)
+	loc := proj.DisplayLocation()
+	if proj.IsRemote() {
+		loc = "SSH • " + loc
+	}
+	sub := widget.NewLabel(loc)
 	sub.TextStyle = fyne.TextStyle{Monospace: true}
 	sub.Wrapping = fyne.TextWrapBreak
 
-	hint := widget.NewLabel("Envie um prompt abaixo para iniciar uma conversa com o Claude Code neste projeto.")
+	hintText := "Envie um prompt abaixo para iniciar uma conversa com o Claude Code neste projeto."
+	if proj.IsRemote() {
+		hintText = "Projeto remoto SSH/SFTP (Zero Footprint): o Claude Code roda 100% local e acessa o servidor via ponte MCP embutida."
+	}
+	hint := widget.NewLabel(hintText)
 	hint.Wrapping = fyne.TextWrapWord
 
 	suggestions := newFlowWrap(
@@ -711,10 +849,53 @@ func (p *Panel) makeUserCard(text string, images []string) fyne.CanvasObject {
 	return makeCard(uitheme.UserCard, uitheme.BorderAccent, newFitWidthVBox(4, nil, items...))
 }
 
+func (p *Panel) makeAssistantHeader(getText func() string) fyne.CanvasObject {
+	dot := canvas.NewCircle(uitheme.Primary)
+	dotBox := container.NewGridWrap(fyne.NewSize(8, 8), dot)
+
+	hdrTxt := canvas.NewText("Claude Code", uitheme.Muted)
+	hdrTxt.TextSize = uitheme.FontSizeUI - 1.5
+	hdrTxt.TextStyle = fyne.TextStyle{Bold: true}
+
+	left := container.NewHBox(container.NewCenter(dotBox), hdrTxt)
+
+	if p.win == nil || getText == nil {
+		return left
+	}
+	var copyBtn *widget.Button
+	copyBtn = widget.NewButton("Copiar", func() {
+		txt := strings.TrimSpace(getText())
+		if txt == "" {
+			return
+		}
+		p.win.Clipboard().SetContent(txt)
+		copyBtn.SetText("Copiado")
+		time.AfterFunc(1500*time.Millisecond, func() {
+			fyne.Do(func() {
+				copyBtn.SetText("Copiar")
+			})
+		})
+	})
+	copyBtn.Importance = widget.LowImportance
+	return container.NewBorder(nil, nil, left, copyBtn)
+}
+
+func makeEditorialAssistantContainer(content fyne.CanvasObject) fyne.CanvasObject {
+	// Clean editorial canvas without heavy card borders — matches modern Claude/IDE chat typography.
+	padLeft := canvas.NewRectangle(color.Transparent)
+	padLeft.SetMinSize(fyne.NewSize(8, 1))
+	padRight := canvas.NewRectangle(color.Transparent)
+	padRight.SetMinSize(fyne.NewSize(8, 1))
+	bottomDivider := canvas.NewRectangle(uitheme.Border)
+	bottomDivider.SetMinSize(fyne.NewSize(1, 1))
+
+	inner := container.NewBorder(makeVSpacer(4), makeVSpacer(10), padLeft, padRight, content)
+	return newFitWidthVBox(0, nil, inner, bottomDivider)
+}
+
 func (p *Panel) makeAssistantCard(m store.Message) fyne.CanvasObject {
-	hdr := canvas.NewText("CLAUDE CODE", uitheme.Primary)
-	hdr.TextSize = uitheme.FontSizeUI - 2.5
-	hdr.TextStyle = fyne.TextStyle{Bold: true}
+	rawText := m.Text
+	hdr := p.makeAssistantHeader(func() string { return rawText })
 
 	items := []fyne.CanvasObject{hdr}
 
@@ -743,10 +924,10 @@ func (p *Panel) makeAssistantCard(m store.Message) fyne.CanvasObject {
 	}
 
 	if m.Text != "" {
-		items = append(items, buildMarkdownBody(m.Text))
+		items = append(items, buildMarkdownBodyWithWindow(m.Text, p.win))
 	}
 
-	if files := extractProjectFiles(p.activeWorkDir, m.Text, m.ToolCalls); len(files) > 0 {
+	if files := extractProjectFiles(p.activeWorkDir, p.activeIsRemote, m.Text, m.ToolCalls); len(files) > 0 {
 		items = append(items, p.buildFileChipsRow(files))
 	}
 
@@ -759,7 +940,7 @@ func (p *Panel) makeAssistantCard(m store.Message) fyne.CanvasObject {
 		items = append(items, meta)
 	}
 
-	return makeCard(uitheme.Surface, uitheme.Border, newFitWidthVBox(4, nil, items...))
+	return makeEditorialAssistantContainer(newFitWidthVBox(8, nil, items...))
 }
 
 func (p *Panel) buildFileChipsRow(files []string) fyne.CanvasObject {
@@ -783,7 +964,7 @@ func (p *Panel) buildFileChipsRow(files []string) fyne.CanvasObject {
 
 var fileRefRegex = regexp.MustCompile(`(?:\x60([^\x60\s]+)\x60|\[[^\]]+\]\(([^)\s]+)\)|\b([A-Za-z0-9_.\-/]+\.[A-Za-z0-9]{1,8})\b)`)
 
-func extractProjectFiles(workDir, text string, tools []store.ToolCallRecord) []string {
+func extractProjectFiles(workDir string, isRemote bool, text string, tools []store.ToolCallRecord) []string {
 	if workDir == "" {
 		return nil
 	}
@@ -801,6 +982,22 @@ func extractProjectFiles(workDir, text string, tools []store.ToolCallRecord) []s
 			c = c[:idx]
 		}
 		c = strings.TrimPrefix(c, "./")
+		if isRemote {
+			base := strings.TrimRight(strings.ReplaceAll(workDir, `\`, "/"), "/")
+			c = strings.ReplaceAll(c, `\`, "/")
+			if strings.HasPrefix(c, base+"/") {
+				c = strings.TrimPrefix(c, base+"/")
+			} else if strings.HasPrefix(c, "/") {
+				return
+			}
+			c = strings.TrimPrefix(c, "./")
+			if c == "" || c == "." || strings.HasPrefix(c, "..") || !strings.Contains(c, ".") || seen[c] {
+				return
+			}
+			seen[c] = true
+			out = append(out, c)
+			return
+		}
 		if filepath.IsAbs(c) {
 			if rel, err := filepath.Rel(workDir, c); err == nil && !strings.HasPrefix(rel, "..") {
 				c = rel

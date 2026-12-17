@@ -24,18 +24,27 @@ var (
 	IconColorHex string  = "#DCE3F2"
 )
 
+// Custom Fyne theme color names used by the editorial chat Markdown renderer.
+const (
+	ColorNameBodyText   fyne.ThemeColorName = "goagentsgo_body_text"
+	ColorNameInlineCode fyne.ThemeColorName = "goagentsgo_inline_code"
+)
+
 // Active palette colors (updated whenever New() is called so custom cards stay in sync).
 var (
 	Bg           = color.NRGBA{R: 13, G: 16, B: 23, A: 255}
 	Surface      = color.NRGBA{R: 19, G: 23, B: 34, A: 255}
 	Card         = color.NRGBA{R: 25, G: 30, B: 44, A: 255}
 	CardElevated = color.NRGBA{R: 31, G: 37, B: 54, A: 255}
+	CodeBg       = color.NRGBA{R: 26, G: 31, B: 43, A: 255}
 	UserCard     = color.NRGBA{R: 30, G: 36, B: 60, A: 255}
 	Border       = color.NRGBA{R: 38, G: 45, B: 64, A: 255}
 	BorderAccent = color.NRGBA{R: 79, G: 84, B: 196, A: 255}
 	Primary      = color.NRGBA{R: 99, G: 102, B: 241, A: 255}
 	Hover        = color.NRGBA{R: 35, G: 42, B: 60, A: 255}
-	Text         = color.NRGBA{R: 232, G: 236, B: 244, A: 255}
+	Text         = color.NRGBA{R: 236, G: 240, B: 248, A: 255}
+	BodyText     = color.NRGBA{R: 210, G: 217, B: 230, A: 255}
+	InlineCode   = color.NRGBA{R: 147, G: 197, B: 253, A: 255}
 	Muted        = color.NRGBA{R: 138, G: 148, B: 168, A: 255}
 	Gutter       = color.NRGBA{R: 92, G: 102, B: 122, A: 255}
 
@@ -130,10 +139,13 @@ func applyPalette(opts Options) bool {
 		Surface = color.NRGBA{R: 255, G: 255, B: 255, A: 255}
 		Card = color.NRGBA{R: 237, G: 241, B: 247, A: 255}
 		CardElevated = color.NRGBA{R: 226, G: 232, B: 242, A: 255}
+		CodeBg = color.NRGBA{R: 238, G: 242, B: 248, A: 255}
 		UserCard = color.NRGBA{R: 235, G: 240, B: 255, A: 255}
 		Border = color.NRGBA{R: 212, G: 218, B: 230, A: 255}
 		Hover = color.NRGBA{R: 225, G: 231, B: 242, A: 255}
-		Text = color.NRGBA{R: 20, G: 25, B: 36, A: 255}
+		Text = color.NRGBA{R: 18, G: 23, B: 34, A: 255}
+		BodyText = color.NRGBA{R: 42, G: 50, B: 66, A: 255}
+		InlineCode = color.NRGBA{R: 3, G: 105, B: 161, A: 255}
 		Muted = color.NRGBA{R: 98, G: 110, B: 130, A: 255}
 		Gutter = color.NRGBA{R: 130, G: 140, B: 158, A: 255}
 		setLightSemantics()
@@ -144,24 +156,30 @@ func applyPalette(opts Options) bool {
 		Surface = color.NRGBA{R: 255, G: 253, B: 249, A: 255}
 		Card = color.NRGBA{R: 242, G: 237, B: 229, A: 255}
 		CardElevated = color.NRGBA{R: 234, G: 227, B: 216, A: 255}
+		CodeBg = color.NRGBA{R: 240, G: 235, B: 226, A: 255}
 		UserCard = color.NRGBA{R: 238, G: 236, B: 248, A: 255}
 		Border = color.NRGBA{R: 219, G: 211, B: 199, A: 255}
 		Hover = color.NRGBA{R: 233, G: 226, B: 215, A: 255}
-		Text = color.NRGBA{R: 32, G: 29, B: 26, A: 255}
+		Text = color.NRGBA{R: 28, G: 25, B: 22, A: 255}
+		BodyText = color.NRGBA{R: 54, G: 49, B: 44, A: 255}
+		InlineCode = color.NRGBA{R: 154, G: 52, B: 18, A: 255}
 		Muted = color.NRGBA{R: 112, G: 104, B: 96, A: 255}
 		Gutter = color.NRGBA{R: 142, G: 134, B: 124, A: 255}
 		setLightSemantics()
 		return true
 
 	case "obsidian":
-		Bg = color.NRGBA{R: 9, G: 9, B: 11, A: 255}
-		Surface = color.NRGBA{R: 16, G: 16, B: 20, A: 255}
-		Card = color.NRGBA{R: 24, G: 24, B: 29, A: 255}
-		CardElevated = color.NRGBA{R: 32, G: 32, B: 38, A: 255}
+		Bg = color.NRGBA{R: 12, G: 12, B: 14, A: 255}
+		Surface = color.NRGBA{R: 18, G: 18, B: 22, A: 255}
+		Card = color.NRGBA{R: 26, G: 26, B: 31, A: 255}
+		CardElevated = color.NRGBA{R: 34, G: 34, B: 40, A: 255}
+		CodeBg = color.NRGBA{R: 28, G: 28, B: 33, A: 255}
 		UserCard = color.NRGBA{R: 28, G: 30, B: 46, A: 255}
-		Border = color.NRGBA{R: 40, G: 40, B: 48, A: 255}
+		Border = color.NRGBA{R: 42, G: 42, B: 50, A: 255}
 		Hover = color.NRGBA{R: 36, G: 36, B: 44, A: 255}
-		Text = color.NRGBA{R: 240, G: 240, B: 245, A: 255}
+		Text = color.NRGBA{R: 244, G: 244, B: 248, A: 255}
+		BodyText = color.NRGBA{R: 214, G: 216, B: 224, A: 255}
+		InlineCode = color.NRGBA{R: 147, G: 197, B: 253, A: 255}
 		Muted = color.NRGBA{R: 146, G: 146, B: 160, A: 255}
 		Gutter = color.NRGBA{R: 96, G: 96, B: 110, A: 255}
 		setDarkSemantics()
@@ -172,10 +190,13 @@ func applyPalette(opts Options) bool {
 		Surface = color.NRGBA{R: 46, G: 52, B: 64, A: 255}
 		Card = color.NRGBA{R: 55, G: 62, B: 77, A: 255}
 		CardElevated = color.NRGBA{R: 64, G: 72, B: 89, A: 255}
+		CodeBg = color.NRGBA{R: 48, G: 54, B: 67, A: 255}
 		UserCard = color.NRGBA{R: 58, G: 68, B: 92, A: 255}
 		Border = color.NRGBA{R: 76, G: 86, B: 106, A: 255}
 		Hover = color.NRGBA{R: 67, G: 76, B: 94, A: 255}
-		Text = color.NRGBA{R: 236, G: 239, B: 244, A: 255}
+		Text = color.NRGBA{R: 240, G: 243, B: 248, A: 255}
+		BodyText = color.NRGBA{R: 216, G: 222, B: 233, A: 255}
+		InlineCode = color.NRGBA{R: 136, G: 192, B: 208, A: 255}
 		Muted = color.NRGBA{R: 165, G: 177, B: 198, A: 255}
 		Gutter = color.NRGBA{R: 120, G: 132, B: 156, A: 255}
 		setDarkSemantics()
@@ -186,10 +207,13 @@ func applyPalette(opts Options) bool {
 		Surface = color.NRGBA{R: 34, G: 36, B: 52, A: 255}
 		Card = color.NRGBA{R: 44, G: 47, B: 66, A: 255}
 		CardElevated = color.NRGBA{R: 54, G: 58, B: 82, A: 255}
+		CodeBg = color.NRGBA{R: 38, G: 40, B: 58, A: 255}
 		UserCard = color.NRGBA{R: 56, G: 50, B: 86, A: 255}
 		Border = color.NRGBA{R: 68, G: 71, B: 98, A: 255}
 		Hover = color.NRGBA{R: 58, G: 62, B: 88, A: 255}
-		Text = color.NRGBA{R: 244, G: 244, B: 248, A: 255}
+		Text = color.NRGBA{R: 248, G: 248, B: 252, A: 255}
+		BodyText = color.NRGBA{R: 220, G: 222, B: 238, A: 255}
+		InlineCode = color.NRGBA{R: 139, G: 233, B: 253, A: 255}
 		Muted = color.NRGBA{R: 162, G: 166, B: 196, A: 255}
 		Gutter = color.NRGBA{R: 112, G: 116, B: 148, A: 255}
 		setDarkSemantics()
@@ -200,10 +224,13 @@ func applyPalette(opts Options) bool {
 		Surface = color.NRGBA{R: 19, G: 23, B: 34, A: 255}
 		Card = color.NRGBA{R: 25, G: 30, B: 44, A: 255}
 		CardElevated = color.NRGBA{R: 31, G: 37, B: 54, A: 255}
+		CodeBg = color.NRGBA{R: 26, G: 31, B: 43, A: 255}
 		UserCard = color.NRGBA{R: 30, G: 36, B: 60, A: 255}
 		Border = color.NRGBA{R: 38, G: 45, B: 64, A: 255}
 		Hover = color.NRGBA{R: 35, G: 42, B: 60, A: 255}
-		Text = color.NRGBA{R: 232, G: 236, B: 244, A: 255}
+		Text = color.NRGBA{R: 236, G: 240, B: 248, A: 255}
+		BodyText = color.NRGBA{R: 210, G: 217, B: 230, A: 255}
+		InlineCode = color.NRGBA{R: 147, G: 197, B: 253, A: 255}
 		Muted = color.NRGBA{R: 138, G: 148, B: 168, A: 255}
 		Gutter = color.NRGBA{R: 92, G: 102, B: 122, A: 255}
 		setDarkSemantics()
@@ -256,6 +283,10 @@ func (t *AntigravityTheme) Color(name fyne.ThemeColorName, _ fyne.ThemeVariant) 
 		return Primary
 	case fyneTheme.ColorNameForeground:
 		return Text
+	case ColorNameBodyText:
+		return BodyText
+	case ColorNameInlineCode:
+		return InlineCode
 	case fyneTheme.ColorNamePlaceHolder, fyneTheme.ColorNameDisabled:
 		return Muted
 	case fyneTheme.ColorNameSeparator, fyneTheme.ColorNameInputBorder:
@@ -287,9 +318,9 @@ func (t *AntigravityTheme) Size(name fyne.ThemeSizeName) float32 {
 	case fyneTheme.SizeNameText:
 		return base
 	case fyneTheme.SizeNameSubHeadingText:
-		return base + 1.5
+		return base + 2.5
 	case fyneTheme.SizeNameHeadingText:
-		return base + 3
+		return base + 5
 	case fyneTheme.SizeNamePadding:
 		return 5
 	case fyneTheme.SizeNameInnerPadding:

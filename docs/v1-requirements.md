@@ -104,23 +104,48 @@ O usuário deve poder alternar com facilidade entre trabalhar em vários projeto
 
 ---
 
-## 6. Edição Manual de Código no App (Estratégia Faseada)
+## 6. Projetos Remotos via SSH/SFTP (Servidor Dev Compartilhado / VPN)
+
+Muitos projetos ficam hospedados em servidores de desenvolvimento/homologação acessados via VPN (muitas vezes compartilhados entre vários devs e o cliente). **Não é aceitável instalar o Claude Code, Node ou credenciais pessoais nesses servidores.**
+
+- **Arquitetura Zero Footprint (Claude Local + Ponte MCP SSH/SFTP):**
+  - O **Claude Code roda 100% na máquina local do usuário** (usando a conta/chave local).
+  - Um projeto pode ser configurado como **Local** ou **Remoto (SSH/SFTP)** (`host`/alias do `~/.ssh/config`, porta, usuário, chave SSH/`ssh-agent` ou senha salva no keyring seguro).
+  - Para projetos remotos, o `go-agents-go` expõe um **MCP server local embutido** (via `golang.org/x/crypto/ssh` + `github.com/pkg/sftp`, puro Go, funcionando igualmente no Windows e Linux sem exigir SSHFS) conectado ao servidor:
+    - `remote_read_file` / `remote_write_file` / `remote_edit_file` (SFTP — alterações refletem imediatamente no servidor).
+    - `remote_list_dir` (SFTP).
+    - `remote_grep` / `remote_find` (via SSH — buscas rápidas direto no servidor para investigar bugs sem baixar o projeto inteiro).
+    - `remote_exec` (execução de comandos via SSH no diretório remoto, ex.: `git`, `wp-cli`, `composer`, leitura de logs).
+  - **Foco remoto sem bloquear o local:** o system prompt da sessão direciona o agente a trabalhar prioritariamente no ambiente remoto via tools da ponte, mas **sem desabilitar completamente o acesso local** (caso o usuário precise consultar arquivos, anotações ou referências no próprio PC).
+- **Escopo Flexível (Leitura Ampla vs. Escrita Focada):**
+  - **Raiz de leitura/busca (`BasePath`):** caminho mais genérico no servidor (ex.: `/var/www/site` ou `/var/www/site/wp-content`) para o agente conseguir buscar trechos de código, rastrear hooks/origens de bugs e ler arquivos relacionados livremente.
+  - **Escopo de escrita (`WritePaths`, opcional):** lista opcional de subpastas onde o agente pode editar livremente (ex.: `wp-content/plugins/meu-plugin`), evitando alterar por acidente o código que outro colega está editando (ex.: tema ou outros plugins). Se precisar editar fora do escopo de escrita, pede confirmação explícita.
+- **Proteções para Trabalho em Equipe no Mesmo Servidor:**
+  - **Detecção de conflito antes de salvar (Optimistic Locking):** ao ler um arquivo via SFTP, guardar `mtime`/hash; antes de gravar, validar se o arquivo foi modificado no servidor por outro dev e alertar em vez de sobrescrever silenciosamente.
+  - **Controle de comandos SSH:** aprovação explícita para `remote_exec` no modo padrão (e opção de bloquear shell / deixar somente leitura/edição de arquivos).
+  - **Visibilidade na UI:** badge `SSH` no projeto, botão **Testar conexão**, status da conexão SSH/VPN e exibição da branch Git atual no header do projeto remoto (quando aplicável).
+  - **Editor externo / embutido:** o explorador/editor simples do app também opera via SFTP no projeto remoto, e o atalho de editor externo pode abrir via VS Code Remote-SSH (`code --remote ssh-remote+<host> <caminho>`).
+
+---
+
+## 7. Edição Manual de Código no App (Estratégia Faseada)
 
 Como o Fyne não oferece um editor de código completo nativamente (LSP, syntax highlighting avançado, minimap), este item deve seguir uma abordagem incremental para não atrasar a entrega da v1:
 
 - **Fase 1 (v1 — MVP leve, opcional/simples):**
-  - Explorador simples de arquivos do projeto ativo + visualizador/editor básico em fonte monoespaçada para edições pontuais (abrir arquivo, editar texto, indicador de modificado `*`, salvar com `Ctrl+S`).
+  - Explorador simples de arquivos do projeto ativo (local ou via SFTP em projetos remotos) + visualizador/editor básico em fonte monoespaçada para edições pontuais (abrir arquivo, editar texto, indicador de modificado `*`, salvar com `Ctrl+S`).
   - Se a implementação comprometer estabilidade ou prazo da v1, priorizar o botão de **Abrir no editor externo** (VS Code/etc.) e mover o editor embutido para a v1.1.
 - **Fase 2 (v1.1 / v2):**
   - Syntax highlighting, múltiplas abas de arquivo, visualização de diff das alterações feitas pelo agente e busca por arquivo/texto no projeto.
 
 ---
 
-## 7. Ordem Sugerida de Implementação (v1)
+## 8. Ordem Sugerida de Implementação (v1)
 
-1. **Core & Storage:** modelo de dados (`Group`, `Project`, `Chat`, `Preferences`), persistência local e cofre seguro de credenciais.
+1. **Core & Storage:** modelo de dados (`Group`, `Project` com suporte a `Local` e `SSH`, `Chat`, `Preferences`), persistência local e cofre seguro de credenciais.
 2. **Claude Code Provider + Auth:** detecção de CLI/auth, fluxo de login no app (OAuth/API key), execução segura em Linux e Windows com streaming estável.
 3. **UI Base & Tema Editável:** tema customizado do Fyne (claro/escuro, accent, tamanho de fonte), layout com splits e painéis colapsáveis.
 4. **Sidebar Hierárquica & Modos de Projeto:** grupos → projetos → chats, modo foco na mesma tela (com botão de voltar), abrir projeto em nova aba/janela e atalho de editor externo.
-5. **Editor Manual Leve (ou v1.1):** árvore de arquivos do projeto + edição básica com `Ctrl+S` (conforme complexidade).
-6. **Polimento & Empacotamento:** testes em Linux e Windows, build reproduzível via `Makefile` / `fyne-cross`.
+5. **Ponte Remota SSH/SFTP (MCP Local):** cliente SSH/SFTP em Go, MCP server embutido com escopo de leitura ampla vs. escrita focada, proteção de conflito por `mtime`/hash e status de conexão/branch na UI.
+6. **Editor Manual Leve (ou v1.1):** árvore de arquivos do projeto (local e SFTP) + edição básica com `Ctrl+S` (conforme complexidade).
+7. **Polimento & Empacotamento:** testes em Linux e Windows, build reproduzível via `Makefile` / `fyne-cross`.

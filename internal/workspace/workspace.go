@@ -63,14 +63,19 @@ func GitBranch(dir string) string {
 
 // GitStatus returns a map of relative path (slash-separated) -> short status ("M", "A", "D", "?").
 func GitStatus(dir string) map[string]string {
-	res := make(map[string]string)
 	cmd := exec.Command("git", "status", "--porcelain")
 	cmd.Dir = dir
 	out, err := cmd.Output()
 	if err != nil {
-		return res
+		return make(map[string]string)
 	}
-	for _, line := range strings.Split(string(out), "\n") {
+	return ParseGitStatus(string(out))
+}
+
+// ParseGitStatus parses `git status --porcelain` output into relPath -> short status.
+func ParseGitStatus(raw string) map[string]string {
+	res := make(map[string]string)
+	for _, line := range strings.Split(raw, "\n") {
 		if len(line) < 4 {
 			continue
 		}
@@ -187,6 +192,27 @@ func OpenExternalEditor(editorCmd, dir string) error {
 	return cmd.Start()
 }
 
+// OpenExternalSSH opens a remote SSH project in VS Code / Cursor Remote-SSH
+// (`code --remote ssh-remote+<host> <basePath>`).
+func OpenExternalSSH(editorCmd, host, user, basePath string) error {
+	editorCmd = strings.TrimSpace(editorCmd)
+	if editorCmd == "" {
+		editorCmd = "code"
+	}
+	parts := strings.Fields(editorCmd)
+	bin := parts[0]
+	remoteTarget := strings.TrimSpace(host)
+	if u := strings.TrimSpace(user); u != "" && !strings.Contains(remoteTarget, "@") {
+		remoteTarget = u + "@" + remoteTarget
+	}
+	if basePath == "" {
+		basePath = "/"
+	}
+	args := append(parts[1:], "--remote", "ssh-remote+"+remoteTarget, basePath)
+	cmd := exec.Command(bin, args...)
+	return cmd.Start()
+}
+
 // GitDiff returns parsed unified diff lines (working tree + staged) and count of changed files.
 func GitDiff(dir string) ([]DiffLine, int) {
 	cmd := exec.Command("git", "diff", "HEAD", "--no-color")
@@ -198,8 +224,12 @@ func GitDiff(dir string) ([]DiffLine, int) {
 		cmd2.Dir = dir
 		out, _ = cmd2.Output()
 	}
+	return ParseGitDiff(string(out))
+}
 
-	raw := strings.TrimRight(string(out), "\n")
+// ParseGitDiff parses raw unified git diff output into DiffLines and changed file count.
+func ParseGitDiff(raw string) ([]DiffLine, int) {
+	raw = strings.TrimRight(raw, "\n")
 	if raw == "" {
 		return nil, 0
 	}

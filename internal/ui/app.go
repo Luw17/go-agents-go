@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"image/color"
 	"os"
@@ -20,6 +21,8 @@ import (
 
 	"go-agents-go/internal/agent"
 	"go-agents-go/internal/agent/claudecode"
+	"go-agents-go/internal/mcpbridge"
+	"go-agents-go/internal/remote"
 	"go-agents-go/internal/secrets"
 	"go-agents-go/internal/store"
 	uiassets "go-agents-go/internal/ui/assets"
@@ -33,10 +36,11 @@ import (
 
 // App manages the Fyne application, shared state, and one or more workspace windows.
 type App struct {
-	fyneApp  fyne.App
-	store    *store.Store
-	vault    *secrets.Vault
-	provider *claudecode.Provider
+	fyneApp   fyne.App
+	store     *store.Store
+	vault     *secrets.Vault
+	provider  *claudecode.Provider
+	remoteMgr *remote.Manager
 
 	mu      sync.Mutex
 	windows []*workspaceWindow
@@ -55,13 +59,16 @@ type workspaceWindow struct {
 	chat      *chat.Panel
 	inspector *inspector.Panel
 
-	topBarBg     *canvas.Rectangle
-	brandTxt     *canvas.Text
-	projBadgeTxt *canvas.Text
-	statusTxt    *canvas.Text
-	exitFocusBtn *widget.Button
-	mainSplit    *container.Split
-	centerRight  *container.Split
+	topBarBg      *canvas.Rectangle
+	projBadgeBg   *canvas.Rectangle
+	brandTxt      *canvas.Text
+	projBadgeTxt  *canvas.Text
+	statusTxt     *canvas.Text
+	exitFocusBtn  *widget.Button
+	mainSplit     *container.Split
+	centerRight   *container.Split
+	splashOverlay fyne.CanvasObject
+	splashBar     *widget.ProgressBarInfinite
 
 	sidebarVisible   bool
 	inspectorVisible bool
@@ -74,10 +81,11 @@ func New(st *store.Store, vault *secrets.Vault, prov *claudecode.Provider) *App 
 	fa := app.NewWithID("dev.goagentsgo.app")
 	fa.SetIcon(uiassets.AppIcon)
 	a := &App{
-		fyneApp:  fa,
-		store:    st,
-		vault:    vault,
-		provider: prov,
+		fyneApp:   fa,
+		store:     st,
+		vault:     vault,
+		provider:  prov,
+		remoteMgr: remote.NewManager(vault),
 	}
 	a.applyTheme()
 	a.openWindow("")
@@ -90,6 +98,9 @@ func (a *App) syncAllProjectSessions() {
 	totalAdded := 0
 	synced := false
 	for _, p := range projects {
+		if p.IsRemote() {
+			continue
+		}
 		imported, err := claudecode.LoadProjectSessions(p.Path, 25)
 		if err != nil || len(imported) == 0 {
 			continue
@@ -175,12 +186,15 @@ func (a *App) openWindow(isolatedProjID string) {
 	})
 
 	ww.sidebar = sidebar.New(w, sidebar.Callbacks{
-		OnAddGroup:     ww.promptAddGroup,
-		OnRenameGroup:  ww.promptRenameGroup,
-		OnDeleteGroup:  ww.deleteGroup,
-		OnToggleGroup:  ww.toggleGroup,
-		OnAddProject:   ww.openFolderPicker,
-		OnToggleProj:   ww.toggleProject,
+		OnAddGroup:       ww.promptAddGroup,
+		OnRenameGroup:    ww.promptRenameGroup,
+		OnDeleteGroup:    ww.deleteGroup,
+		OnToggleGroup:    ww.toggleGroup,
+		OnAddProject:     ww.openFolderPicker,
+		OnAddSSHProject:  ww.promptAddSSHProject,
+		OnEditSSHProject: ww.promptEditSSHProject,
+		OnDisconnectSSH:  ww.disconnectSSHProject,
+		OnToggleProj:     ww.toggleProject,
 		OnFocusProject: ww.focusProject,
 		OnExitFocus:    ww.exitFocus,
 		OnOpenWindow:   func(projID string) { a.openWindow(projID) },
@@ -234,17 +248,37 @@ func (a *App) openWindow(isolatedProjID string) {
 			}
 		}
 		a.windows = out
+		remaining := len(a.windows)
 		a.mu.Unlock()
+		if remaining == 0 {
+			a.remoteMgr.CloseAll()
+		}
 	})
 
 	a.mu.Lock()
 	a.windows = append(a.windows, ww)
 	a.mu.Unlock()
 
-	ww.syncAllViews()
 	if isDedicated {
 		w.Show()
 	}
+
+	// Keep the branded splash overlay visible briefly while the OS/WM maps and sizes
+	// the window, then populate & reveal the workspace cleanly at the final viewport size.
+	go func() {
+		time.Sleep(320 * time.Millisecond)
+		fyne.Do(func() {
+			ww.syncAllViews()
+			ww.mainSplit.Refresh()
+			ww.centerRight.Refresh()
+			if ww.splashBar != nil {
+				ww.splashBar.Stop()
+			}
+			if ww.splashOverlay != nil {
+				ww.splashOverlay.Hide()
+			}
+		})
+	}()
 }
 
 func (ww *workspaceWindow) buildLayout() {
@@ -261,7 +295,11 @@ func (ww *workspaceWindow) buildLayout() {
 	ww.projBadgeTxt = canvas.NewText("Sem projeto", uitheme.Cyan)
 	ww.projBadgeTxt.TextSize = 11.5
 	ww.projBadgeTxt.TextStyle = fyne.TextStyle{Bold: true}
-	projBadge := makeBadge(uitheme.Card, container.NewHBox(widget.NewIcon(uitheme.IconGitBranch), ww.projBadgeTxt))
+	ww.projBadgeBg = canvas.NewRectangle(uitheme.Card)
+	ww.projBadgeBg.CornerRadius = 8
+	ww.projBadgeBg.StrokeColor = uitheme.Border
+	ww.projBadgeBg.StrokeWidth = 1
+	projBadge := container.NewStack(ww.projBadgeBg, container.NewPadded(container.NewHBox(widget.NewIcon(uitheme.IconGitBranch), ww.projBadgeTxt)))
 
 	ww.exitFocusBtn = widget.NewButtonWithIcon("Todos os projetos", uitheme.IconArrowLeft, ww.exitFocus)
 	ww.exitFocusBtn.Importance = widget.LowImportance
@@ -376,8 +414,43 @@ func (ww *workspaceWindow) buildLayout() {
 		)),
 	)
 
-	ww.win.SetContent(container.NewBorder(topBar, nil, nil, nil, ww.mainSplit))
+	mainContent := container.NewBorder(topBar, nil, nil, nil, ww.mainSplit)
+	ww.splashOverlay, ww.splashBar = buildSplashOverlay()
+	ww.win.SetContent(container.NewStack(mainContent, ww.splashOverlay))
 	ww.resetStatusBadge()
+}
+
+func buildSplashOverlay() (fyne.CanvasObject, *widget.ProgressBarInfinite) {
+	bg := canvas.NewRectangle(uitheme.Bg)
+
+	logo := canvas.NewImageFromResource(uiassets.AppIcon)
+	logo.FillMode = canvas.ImageFillContain
+	logo.SetMinSize(fyne.NewSize(76, 76))
+
+	title := canvas.NewText("Go Agents Go!", uitheme.Text)
+	title.TextSize = 20
+	title.TextStyle = fyne.TextStyle{Bold: true}
+	title.Alignment = fyne.TextAlignCenter
+
+	sub := canvas.NewText("Carregando workspace...", uitheme.Muted)
+	sub.TextSize = 12
+	sub.Alignment = fyne.TextAlignCenter
+
+	bar := widget.NewProgressBarInfinite()
+	barWrap := container.NewGridWrap(fyne.NewSize(200, bar.MinSize().Height), bar)
+
+	gap := canvas.NewRectangle(color.Transparent)
+	gap.SetMinSize(fyne.NewSize(1, 8))
+
+	centerBox := container.NewVBox(
+		container.NewCenter(logo),
+		gap,
+		title,
+		sub,
+		container.NewCenter(barWrap),
+	)
+
+	return container.NewStack(bg, container.NewCenter(centerBox)), bar
 }
 
 func makeBadge(bg color.Color, content fyne.CanvasObject) fyne.CanvasObject {
@@ -443,6 +516,11 @@ func (ww *workspaceWindow) focusedProjectID() string {
 func (ww *workspaceWindow) refreshThemeAndStatus() {
 	ww.topBarBg.FillColor = uitheme.Surface
 	ww.topBarBg.Refresh()
+	if ww.projBadgeBg != nil {
+		ww.projBadgeBg.FillColor = uitheme.Card
+		ww.projBadgeBg.StrokeColor = uitheme.Border
+		ww.projBadgeBg.Refresh()
+	}
 	if ww.brandTxt != nil {
 		ww.brandTxt.Color = uitheme.Text
 		ww.brandTxt.Refresh()
@@ -450,6 +528,7 @@ func (ww *workspaceWindow) refreshThemeAndStatus() {
 	ww.projBadgeTxt.Color = uitheme.Cyan
 	ww.projBadgeTxt.Refresh()
 	ww.sidebar.RefreshTheme()
+	ww.chat.RefreshTheme()
 	ww.inspector.RefreshTheme()
 	ww.resetStatusBadge()
 	ww.syncAllViews()
@@ -500,9 +579,55 @@ func (ww *workspaceWindow) refreshWorkspaceAsync() {
 	proj, _ := ww.activeContext()
 	if proj == nil {
 		ww.projBadgeTxt.Text = "Sem projeto"
+		ww.projBadgeTxt.Color = uitheme.Cyan
 		ww.projBadgeTxt.Refresh()
 		ww.inspector.SetFiles(nil)
 		ww.inspector.SetDiff(nil, 0)
+		return
+	}
+
+	if proj.IsRemote() {
+		p := proj
+		ww.projBadgeTxt.Text = fmt.Sprintf("SSH  •  %s (conectando...)", p.Name)
+		ww.projBadgeTxt.Color = uitheme.Amber
+		ww.projBadgeTxt.Refresh()
+
+		go func() {
+			cli := ww.app.remoteMgr.Get(p)
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+
+			if err := cli.Connect(ctx); err != nil {
+				fyne.Do(func() {
+					ww.projBadgeTxt.Text = fmt.Sprintf("SSH !  %s (desconectado)", p.Name)
+					ww.projBadgeTxt.Color = uitheme.Amber
+					ww.projBadgeTxt.Refresh()
+					ww.inspector.AppendLog(fmt.Sprintf("ERR SSH (%s): %v", p.SSH.Host, err))
+					ww.inspector.SetFiles(nil)
+					ww.inspector.SetDiff(nil, 0)
+				})
+				return
+			}
+
+			branch := cli.GitBranch(ctx)
+			files, listErr := cli.ListFiles(ctx, 300)
+			diffLines, diffFiles := cli.GitDiff(ctx)
+
+			fyne.Do(func() {
+				if branch != "" {
+					ww.projBadgeTxt.Text = fmt.Sprintf("SSH ●  %s  •  %s", p.Name, branch)
+				} else {
+					ww.projBadgeTxt.Text = fmt.Sprintf("SSH ●  %s  •  %s", p.Name, p.SSH.Host)
+				}
+				ww.projBadgeTxt.Color = uitheme.Green
+				ww.projBadgeTxt.Refresh()
+				if listErr != nil {
+					ww.inspector.AppendLog(fmt.Sprintf("ERR SFTP listar arquivos (%s): %v", p.Name, listErr))
+				}
+				ww.inspector.SetFiles(files)
+				ww.inspector.SetDiff(diffLines, diffFiles)
+			})
+		}()
 		return
 	}
 
@@ -519,6 +644,7 @@ func (ww *workspaceWindow) refreshWorkspaceAsync() {
 			} else {
 				ww.projBadgeTxt.Text = name
 			}
+			ww.projBadgeTxt.Color = uitheme.Cyan
 			ww.projBadgeTxt.Refresh()
 			ww.inspector.SetFiles(files)
 			ww.inspector.SetDiff(diffLines, diffFiles)
@@ -607,6 +733,53 @@ func (ww *workspaceWindow) openFolderPicker(groupID string) {
 	d.Show()
 }
 
+func (ww *workspaceWindow) promptAddSSHProject(groupID string) {
+	showSSHProjectDialog(ww.win, ww.app.remoteMgr, ww.app.vault, nil, func(name string, cfg store.SSHConfig, secret string, secretChanged bool) {
+		p := ww.app.store.AddSSHProject(name, groupID, cfg)
+		if secretChanged && ww.app.vault != nil {
+			if err := ww.app.vault.SetSecret(secrets.SSHPasswordKey(p.ID), secret); err != nil {
+				ww.inspector.AppendLog(fmt.Sprintf("ERR salvar segredo SSH no cofre: %v", err))
+			}
+		}
+		_ = ww.app.store.Save()
+		ww.inspector.AppendLog(fmt.Sprintf("OK projeto remoto SSH adicionado: %s (%s)", p.Name, p.DisplayLocation()))
+		ww.syncAllViews()
+	})
+}
+
+func (ww *workspaceWindow) promptEditSSHProject(projID string) {
+	p := ww.app.store.FindProject(projID)
+	if p == nil || !p.IsRemote() {
+		return
+	}
+	showSSHProjectDialog(ww.win, ww.app.remoteMgr, ww.app.vault, p, func(name string, cfg store.SSHConfig, secret string, secretChanged bool) {
+		ww.app.store.UpdateSSHProject(projID, name, cfg)
+		if secretChanged && ww.app.vault != nil {
+			if err := ww.app.vault.SetSecret(secrets.SSHPasswordKey(projID), secret); err != nil {
+				ww.inspector.AppendLog(fmt.Sprintf("ERR salvar segredo SSH no cofre: %v", err))
+			}
+		}
+		ww.app.remoteMgr.Invalidate(projID)
+		_ = ww.app.store.Save()
+		ww.inspector.AppendLog(fmt.Sprintf("OK configuração SSH atualizada: %s", p.DisplayLocation()))
+		ww.syncAllViews()
+	})
+}
+
+func (ww *workspaceWindow) disconnectSSHProject(projID string) {
+	p := ww.app.store.FindProject(projID)
+	if p == nil || !p.IsRemote() {
+		return
+	}
+	ww.app.remoteMgr.Invalidate(projID)
+	ww.inspector.AppendLog(fmt.Sprintf("OK desconectado de %s", p.DisplayLocation()))
+	if cur, _ := ww.activeContext(); cur != nil && cur.ID == projID {
+		ww.projBadgeTxt.Text = fmt.Sprintf("SSH ○  %s (desconectado)", p.Name)
+		ww.projBadgeTxt.Color = uitheme.Muted
+		ww.projBadgeTxt.Refresh()
+	}
+}
+
 func (ww *workspaceWindow) syncProjectSessions(projID string) {
 	p := ww.app.store.FindProject(projID)
 	if p == nil {
@@ -678,6 +851,15 @@ func (ww *workspaceWindow) openExternalEditor(projID string) {
 		return
 	}
 	ed := ww.app.store.Data.Prefs.ExternalEditor
+	if p.IsRemote() {
+		if err := workspace.OpenExternalSSH(ed, p.SSH.Host, p.SSH.User, p.SSH.BasePath); err != nil {
+			ww.inspector.AppendLog(fmt.Sprintf("ERR abrir Remote-SSH em %q: %v", ed, err))
+			dialog.ShowError(err, ww.win)
+			return
+		}
+		ww.inspector.AppendLog(fmt.Sprintf("OK aberto via Remote-SSH em %s: %s", ed, p.DisplayLocation()))
+		return
+	}
 	if err := workspace.OpenExternalEditor(ed, p.Path); err != nil {
 		ww.inspector.AppendLog(fmt.Sprintf("ERR abrir editor %q: %v", ed, err))
 		dialog.ShowError(err, ww.win)
@@ -739,9 +921,15 @@ func (ww *workspaceWindow) removeProject(projID string) {
 	if p == nil {
 		return
 	}
-	dialog.ShowConfirm("Remover projeto da lista?", fmt.Sprintf("Remover %q da barra lateral? Os arquivos no disco não serão alterados.", p.Name), func(ok bool) {
+	dialog.ShowConfirm("Remover projeto da lista?", fmt.Sprintf("Remover %q da barra lateral? Os arquivos no disco/servidor não serão alterados.", p.Name), func(ok bool) {
 		if !ok {
 			return
+		}
+		if p.IsRemote() {
+			ww.app.remoteMgr.Invalidate(projID)
+			if ww.app.vault != nil {
+				_ = ww.app.vault.DeleteSecret(secrets.SSHPasswordKey(projID))
+			}
 		}
 		ww.app.store.RemoveProject(projID)
 		_ = ww.app.store.Save()
@@ -844,6 +1032,22 @@ func (ww *workspaceWindow) openFilePreview(relPath string) {
 	if proj == nil {
 		return
 	}
+	if proj.IsRemote() {
+		p := proj
+		go func() {
+			cli := ww.app.remoteMgr.Get(p)
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			content, _, err := cli.ReadFile(ctx, relPath)
+			if err != nil {
+				content = fmt.Sprintf("Erro ao ler arquivo remoto via SFTP: %v", err)
+			}
+			fyne.Do(func() {
+				ww.inspector.SetFile(relPath, content)
+			})
+		}()
+		return
+	}
 	dir := proj.Path
 	go func() {
 		content, err := workspace.ReadFile(dir, relPath)
@@ -860,6 +1064,47 @@ func (ww *workspaceWindow) saveEditorFile(relPath, content string) error {
 	proj, _ := ww.activeContext()
 	if proj == nil {
 		return fmt.Errorf("nenhum projeto ativo")
+	}
+	if proj.IsRemote() {
+		cli := ww.app.remoteMgr.Get(proj)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		_, err := cli.WriteFile(ctx, relPath, content, remote.WriteOptions{})
+		if err != nil {
+			if errors.Is(err, remote.ErrConflict) || errors.Is(err, remote.ErrOutsideWriteScope) {
+				title := "Confirmar gravação remota"
+				if errors.Is(err, remote.ErrConflict) {
+					title = "Conflito detectado no servidor"
+				}
+				dialog.ShowConfirm(title, err.Error()+"\n\nDeseja gravar mesmo assim?", func(ok bool) {
+					if !ok {
+						return
+					}
+					go func() {
+						ctx2, cancel2 := context.WithTimeout(context.Background(), 20*time.Second)
+						defer cancel2()
+						_, err2 := cli.WriteFile(ctx2, relPath, content, remote.WriteOptions{
+							ForceConflict:     true,
+							ForceOutsideScope: true,
+						})
+						fyne.Do(func() {
+							if err2 != nil {
+								dialog.ShowError(err2, ww.win)
+								ww.inspector.AppendLog(fmt.Sprintf("ERR SFTP salvar %s: %v", relPath, err2))
+								return
+							}
+							ww.inspector.SetFile(relPath, content)
+							ww.inspector.AppendLog(fmt.Sprintf("OK salvo via SFTP (forçado): %s", relPath))
+							ww.refreshWorkspaceAsync()
+						})
+					}()
+				}, ww.win)
+			}
+			return err
+		}
+		ww.inspector.AppendLog(fmt.Sprintf("OK salvo via SFTP: %s", relPath))
+		ww.refreshWorkspaceAsync()
+		return nil
 	}
 	if err := workspace.WriteFile(proj.Path, relPath, content); err != nil {
 		return err
@@ -966,7 +1211,10 @@ func (ww *workspaceWindow) sendPrompt(prompt, mode, model string, images []strin
 	ww.mu.Unlock()
 
 	allowedTools := store.MergeAllowedTools(ww.app.store.Data.Prefs.AllowedTools, ch.AllowedTools)
-	ww.inspector.AppendLog(fmt.Sprintf("$ claude -p %q (dir=%s, mode=%s, tools=%d, imgs=%d)", prompt, proj.Name, mode, len(allowedTools), len(images)))
+	if proj.IsRemote() {
+		allowedTools = store.MergeAllowedTools(allowedTools, mcpbridge.DefaultAllowedMCPTools(*proj.SSH, mode))
+	}
+	ww.inspector.AppendLog(fmt.Sprintf("$ claude -p %q (proj=%s, mode=%s, tools=%d, imgs=%d)", prompt, proj.Name, mode, len(allowedTools), len(images)))
 
 	go func() {
 		defer func() {
@@ -976,13 +1224,68 @@ func (ww *workspaceWindow) sendPrompt(prompt, mode, model string, images []strin
 			ww.mu.Unlock()
 		}()
 
-		evCh, err := ww.app.provider.Send(ctx, cliPrompt, agent.SendOptions{
+		sendOpts := agent.SendOptions{
 			WorkDir:      proj.Path,
 			SessionID:    ch.SessionID,
 			Model:        model,
 			Mode:         mode,
 			AllowedTools: allowedTools,
-		})
+		}
+
+		if proj.IsRemote() {
+			cli := ww.app.remoteMgr.Get(proj)
+			mcpSrv, mcpErr := mcpbridge.Start(cli)
+			if mcpErr != nil {
+				errText := fmt.Sprintf("**Erro ao iniciar ponte MCP SSH/SFTP:**\n\n%s", mcpErr.Error())
+				ch.Messages = append(ch.Messages, store.Message{
+					ID:        fmt.Sprintf("a-%d", time.Now().UnixNano()),
+					Role:      "assistant",
+					Text:      errText,
+					CreatedAt: time.Now(),
+				})
+				_ = ww.app.store.Save()
+				fyne.Do(func() {
+					ww.chat.UpdateLiveText(errText)
+					ww.chat.SetStreaming(false)
+					ww.inspector.AppendLog("ERR " + mcpErr.Error())
+					ww.resetStatusBadge()
+				})
+				return
+			}
+			defer mcpSrv.Close()
+
+			cfgPath, cleanupCfg, cfgErr := mcpSrv.WriteTempConfig()
+			if cfgErr != nil {
+				errText := fmt.Sprintf("**Erro ao gerar config MCP temporária:**\n\n%s", cfgErr.Error())
+				ch.Messages = append(ch.Messages, store.Message{
+					ID:        fmt.Sprintf("a-%d", time.Now().UnixNano()),
+					Role:      "assistant",
+					Text:      errText,
+					CreatedAt: time.Now(),
+				})
+				_ = ww.app.store.Save()
+				fyne.Do(func() {
+					ww.chat.UpdateLiveText(errText)
+					ww.chat.SetStreaming(false)
+					ww.inspector.AppendLog("ERR " + cfgErr.Error())
+					ww.resetStatusBadge()
+				})
+				return
+			}
+			defer cleanupCfg()
+
+			// Claude Code runs 100% locally (never chdir into a remote path).
+			sendOpts.WorkDir = ""
+			sendOpts.MCPConfigPath = cfgPath
+			sendOpts.AppendSystemPrompt = mcpbridge.BuildRemoteSystemPrompt(*proj.SSH)
+
+			loc := proj.DisplayLocation()
+			fyne.Do(func() {
+				ww.inspector.AppendLog(fmt.Sprintf("SSH ponte MCP local ativa (%s)", loc))
+			})
+		}
+
+		evCh, err := ww.app.provider.Send(ctx, cliPrompt, sendOpts)
 		if err != nil {
 			errText := fmt.Sprintf("**Erro ao executar %s:**\n\n%s", ww.app.provider.Name(), err.Error())
 			ch.Messages = append(ch.Messages, store.Message{

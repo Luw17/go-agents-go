@@ -18,9 +18,12 @@ type Callbacks struct {
 	OnAddGroup     func()
 	OnRenameGroup  func(groupID string)
 	OnDeleteGroup  func(groupID string)
-	OnToggleGroup  func(groupID string)
-	OnAddProject   func(groupID string)
-	OnToggleProj   func(projID string)
+	OnToggleGroup    func(groupID string)
+	OnAddProject     func(groupID string)
+	OnAddSSHProject  func(groupID string)
+	OnEditSSHProject func(projID string)
+	OnDisconnectSSH  func(projID string)
+	OnToggleProj     func(projID string)
 	OnFocusProject func(projID string)
 	OnExitFocus    func()
 	OnOpenWindow   func(projID string)
@@ -117,10 +120,21 @@ func (p *Panel) RenderTree(groups []*store.Group, projects []*store.Project, act
 	})
 	addGrpBtn.Importance = widget.LowImportance
 
-	addProjBtn := widget.NewButtonWithIcon("Projeto", uitheme.IconPlus, func() {
-		if p.cb.OnAddProject != nil {
-			p.cb.OnAddProject("")
-		}
+	var addProjBtn *widget.Button
+	addProjBtn = widget.NewButtonWithIcon("Projeto", uitheme.IconPlus, func() {
+		m := fyne.NewMenu("",
+			fyne.NewMenuItem("Projeto Local (pasta no PC)", func() {
+				if p.cb.OnAddProject != nil {
+					p.cb.OnAddProject("")
+				}
+			}),
+			fyne.NewMenuItem("Projeto Remoto (SSH / SFTP)", func() {
+				if p.cb.OnAddSSHProject != nil {
+					p.cb.OnAddSSHProject("")
+				}
+			}),
+		)
+		showMenuAt(p.win, addProjBtn, m)
 	})
 	addProjBtn.Importance = widget.LowImportance
 
@@ -157,9 +171,14 @@ func (p *Panel) RenderTree(groups []*store.Group, projects []*store.Project, act
 		var menuBtn *widget.Button
 		menuBtn = widget.NewButtonWithIcon("", uitheme.IconMore, func() {
 			m := fyne.NewMenu("",
-				fyne.NewMenuItem("Adicionar projeto neste grupo", func() {
+				fyne.NewMenuItem("Adicionar projeto local neste grupo", func() {
 					if p.cb.OnAddProject != nil {
 						p.cb.OnAddProject(grp.ID)
+					}
+				}),
+				fyne.NewMenuItem("Adicionar projeto remoto (SSH) neste grupo", func() {
+					if p.cb.OnAddSSHProject != nil {
+						p.cb.OnAddSSHProject(grp.ID)
 					}
 				}),
 				fyne.NewMenuItem("Renomear grupo", func() {
@@ -224,7 +243,11 @@ func (p *Panel) renderProjectBlock(proj *store.Project, activeProjID, activeChat
 		icon = uitheme.IconFolderOpen
 	}
 
-	projBtn := widget.NewButtonWithIcon(pr.Name, icon, func() {
+	label := pr.Name
+	if pr.IsRemote() {
+		label = "[SSH] " + pr.Name
+	}
+	projBtn := widget.NewButtonWithIcon(label, icon, func() {
 		if !isFocused && p.cb.OnToggleProj != nil {
 			p.cb.OnToggleProj(pr.ID)
 		}
@@ -253,22 +276,45 @@ func (p *Panel) renderProjectBlock(proj *store.Project, activeProjID, activeChat
 				}
 			}))
 		}
+		extLabel := "Abrir no editor externo"
+		if pr.IsRemote() {
+			extLabel = "Abrir no editor externo (Remote-SSH)"
+		}
 		items = append(items,
 			fyne.NewMenuItem("Abrir em nova janela", func() {
 				if p.cb.OnOpenWindow != nil {
 					p.cb.OnOpenWindow(pr.ID)
 				}
 			}),
-			fyne.NewMenuItem("Abrir no editor externo", func() {
+			fyne.NewMenuItem(extLabel, func() {
 				if p.cb.OnOpenExternal != nil {
 					p.cb.OnOpenExternal(pr.ID)
 				}
 			}),
-			fyne.NewMenuItem("Sincronizar sessões do Claude", func() {
-				if p.cb.OnImportClaude != nil {
-					p.cb.OnImportClaude(pr.ID)
-				}
-			}),
+		)
+		if pr.IsRemote() {
+			items = append(items,
+				fyne.NewMenuItem("Configurar SSH / SFTP...", func() {
+					if p.cb.OnEditSSHProject != nil {
+						p.cb.OnEditSSHProject(pr.ID)
+					}
+				}),
+				fyne.NewMenuItem("Desconectar SSH", func() {
+					if p.cb.OnDisconnectSSH != nil {
+						p.cb.OnDisconnectSSH(pr.ID)
+					}
+				}),
+			)
+		} else {
+			items = append(items,
+				fyne.NewMenuItem("Sincronizar sessões do Claude", func() {
+					if p.cb.OnImportClaude != nil {
+						p.cb.OnImportClaude(pr.ID)
+					}
+				}),
+			)
+		}
+		items = append(items,
 			fyne.NewMenuItemSeparator(),
 			fyne.NewMenuItem("Renomear projeto", func() {
 				if p.cb.OnRenameProj != nil {

@@ -19,4 +19,17 @@ func TestFallbackEncryptionRoundTrip(t *testing.T) {
 	if gotMap[accountKey] != want {
 		t.Fatalf("got %q, want %q", gotMap[accountKey], want)
 	}
+
+	sshKey := SSHPasswordKey("proj-123")
+	gotMap[sshKey] = "super-secret-pass"
+	if err := v.writeFallback(gotMap); err != nil {
+		t.Fatalf("writeFallback multi: %v", err)
+	}
+	got2, err := v.readFallback()
+	if err != nil {
+		t.Fatalf("readFallback multi: %v", err)
+	}
+	if got2[accountKey] != want || got2[sshKey] != "super-secret-pass" {
+		t.Fatalf("unexpected multi-key map: %#v", got2)
+	}
 }

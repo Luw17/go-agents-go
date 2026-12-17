@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/test"
 )
 
@@ -48,5 +49,82 @@ func TestResponsiveTableAndFitWidthResize(t *testing.T) {
 		if list.MinSize().Height <= 0 {
 			t.Fatalf("at width %v: expected positive height, got %v", w, list.MinSize().Height)
 		}
+	}
+}
+
+func TestEditorialMarkdownBlocksAndRender(t *testing.T) {
+	app := test.NewApp()
+	defer app.Quit()
+
+	md := "Não existe uma página completa.\n\n" +
+		"## Como está organizado\n\n" +
+		"```\nDados\n└─ Transparência\n   ├─ Sobre a Instituição\n   └─ Canais\n```\n\n" +
+		"- **O que é a \"Transparência\":** só links para as outras páginas.\n" +
+		"- **Quantas são:** 12 páginas publicadas nesse bloco.\n\n" +
+		"> Nota importante sobre o menu `secondary`.\n\n" +
+		"---\n\n" +
+		"### Recomendação\n\n" +
+		"Manter `secondary` visível."
+
+	blocks := parseMarkdownBlocks(md)
+	wantKinds := []mdBlockKind{
+		mdBlockProse,
+		mdBlockHeading,
+		mdBlockCode,
+		mdBlockList,
+		mdBlockQuote,
+		mdBlockRule,
+		mdBlockHeading,
+		mdBlockProse,
+	}
+	if len(blocks) != len(wantKinds) {
+		t.Fatalf("expected %d blocks, got %d: %+v", len(wantKinds), len(blocks), blocks)
+	}
+	for i, wk := range wantKinds {
+		if blocks[i].Kind != wk {
+			t.Fatalf("block[%d]: got kind %v, want %v", i, blocks[i].Kind, wk)
+		}
+	}
+	if len(blocks[3].Items) != 2 {
+		t.Fatalf("expected 2 list items, got %d", len(blocks[3].Items))
+	}
+
+	body := buildMarkdownBody(md)
+	list := newFitWidthVBox(10, nil, body)
+	list.Resize(fyne.NewSize(780, 900))
+	if list.MinSize().Height <= 0 {
+		t.Fatalf("expected positive rendered height, got %v", list.MinSize().Height)
+	}
+}
+
+func TestPromptEntryEnterVsShiftEnter(t *testing.T) {
+	app := test.NewApp()
+	defer app.Quit()
+
+	submitted := 0
+	entry := newPasteAwareEntry(nil, func() {
+		submitted++
+	})
+	entry.SetText("linha 1")
+	entry.CursorColumn = len("linha 1")
+
+	// Shift+Enter inserts a newline and does NOT submit.
+	entry.KeyDown(&fyne.KeyEvent{Name: desktop.KeyShiftLeft})
+	entry.TypedKey(&fyne.KeyEvent{Name: fyne.KeyReturn})
+	entry.KeyUp(&fyne.KeyEvent{Name: desktop.KeyShiftLeft})
+	if submitted != 0 {
+		t.Fatalf("Shift+Enter should not submit, got submitted=%d", submitted)
+	}
+	if entry.Text != "linha 1\n" {
+		t.Fatalf("Shift+Enter should insert newline, got %q", entry.Text)
+	}
+
+	// Plain Enter submits and does NOT append another newline.
+	entry.TypedKey(&fyne.KeyEvent{Name: fyne.KeyReturn})
+	if submitted != 1 {
+		t.Fatalf("Enter should submit once, got submitted=%d", submitted)
+	}
+	if entry.Text != "linha 1\n" {
+		t.Fatalf("Enter should not insert newline, got %q", entry.Text)
 	}
 }

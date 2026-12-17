@@ -52,14 +52,60 @@ type Group struct {
 	Expanded bool   `json:"expanded"`
 }
 
-// Project represents a local folder registered in the global sidebar.
+// ProjectKind distinguishes local folders from remote SSH/SFTP workspaces.
+type ProjectKind string
+
+const (
+	ProjectLocal ProjectKind = "local"
+	ProjectSSH   ProjectKind = "ssh"
+)
+
+// SSHConfig holds non-secret connection & scope configuration for a remote SSH/SFTP project.
+// Passwords and key passphrases are NEVER stored here — they live in internal/secrets.Vault.
+type SSHConfig struct {
+	Host                string   `json:"host"`                            // hostname, IP, or ~/.ssh/config alias
+	Port                int      `json:"port,omitempty"`                  // 0 means resolve from ~/.ssh/config or default 22
+	User                string   `json:"user,omitempty"`                  // empty means resolve from ~/.ssh/config or current user
+	KeyPath             string   `json:"key_path,omitempty"`              // optional explicit private key path
+	BasePath            string   `json:"base_path"`                       // wide read/search root on remote server
+	WritePaths          []string `json:"write_paths,omitempty"`           // optional focused write scope (subpaths or absolute)
+	AllowExec           bool     `json:"allow_exec"`                      // allow remote_exec SSH commands
+	RequireExecApproval bool     `json:"require_exec_approval,omitempty"` // require explicit approval for remote_exec in default mode
+}
+
+// Project represents a local folder or remote SSH/SFTP workspace registered in the sidebar.
 type Project struct {
-	ID       string  `json:"id"`
-	GroupID  string  `json:"group_id,omitempty"` // "" means "Sem grupo"
-	Name     string  `json:"name"`
-	Path     string  `json:"path"`
-	Expanded bool    `json:"expanded"`
-	Chats    []*Chat `json:"chats"`
+	ID       string      `json:"id"`
+	GroupID  string      `json:"group_id,omitempty"` // "" means "Sem grupo"
+	Kind     ProjectKind `json:"kind,omitempty"`     // "" or "local" -> local; "ssh" -> remote SSH/SFTP
+	Name     string      `json:"name"`
+	Path     string      `json:"path"` // local folder path, or BasePath for SSH
+	SSH      *SSHConfig  `json:"ssh,omitempty"`
+	Expanded bool        `json:"expanded"`
+	Chats    []*Chat     `json:"chats"`
+}
+
+// IsRemote returns true when the project is configured as a remote SSH/SFTP project.
+func (p *Project) IsRemote() bool {
+	return p != nil && p.Kind == ProjectSSH && p.SSH != nil
+}
+
+// DisplayLocation returns a human-readable location string for headers and logs.
+func (p *Project) DisplayLocation() string {
+	if p == nil {
+		return ""
+	}
+	if p.IsRemote() {
+		target := p.SSH.Host
+		if p.SSH.User != "" {
+			target = p.SSH.User + "@" + target
+		}
+		if p.SSH.BasePath != "" {
+			return target + ":" + p.SSH.BasePath
+		}
+		return target
+	}
+	return p.Path
 }
 
 // Preferences holds user-editable UI & runtime settings (never secrets/tokens).
@@ -325,7 +371,7 @@ func (s *Store) AddProject(absPath, groupID string) *Project {
 
 	clean := filepath.Clean(absPath)
 	for _, p := range s.Data.Projects {
-		if filepath.Clean(p.Path) == clean {
+		if !p.IsRemote() && filepath.Clean(p.Path) == clean {
 			p.Expanded = true
 			s.Data.ActiveProjID = p.ID
 			if len(p.Chats) > 0 {
@@ -343,6 +389,7 @@ func (s *Store) AddProject(absPath, groupID string) *Project {
 	proj := &Project{
 		ID:       newID("proj"),
 		GroupID:  groupID,
+		Kind:     ProjectLocal,
 		Name:     filepath.Base(clean),
 		Path:     clean,
 		Expanded: true,
@@ -352,6 +399,87 @@ func (s *Store) AddProject(absPath, groupID string) *Project {
 	s.Data.ActiveProjID = proj.ID
 	s.Data.ActiveChatID = chat.ID
 	return proj
+}
+
+// AddSSHProject registers a new remote SSH/SFTP project and selects it.
+func (s *Store) AddSSHProject(name, groupID string, cfg SSHConfig) *Project {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cfg = normalizeSSHConfig(cfg)
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = cfg.Host
+		if cfg.BasePath != "" && cfg.BasePath != "/" {
+			parts := strings.Split(strings.TrimRight(cfg.BasePath, "/"), "/")
+			if last := parts[len(parts)-1]; last != "" {
+				name = last + " (" + cfg.Host + ")"
+			}
+		}
+	}
+
+	chat := &Chat{
+		ID:        newID("chat"),
+		Title:     "Novo chat",
+		UpdatedAt: time.Now(),
+	}
+	sshCopy := cfg
+	proj := &Project{
+		ID:       newID("proj"),
+		GroupID:  groupID,
+		Kind:     ProjectSSH,
+		Name:     name,
+		Path:     cfg.BasePath,
+		SSH:      &sshCopy,
+		Expanded: true,
+		Chats:    []*Chat{chat},
+	}
+	s.Data.Projects = append(s.Data.Projects, proj)
+	s.Data.ActiveProjID = proj.ID
+	s.Data.ActiveChatID = chat.ID
+	return proj
+}
+
+// UpdateSSHProject updates an existing remote SSH/SFTP project's settings.
+func (s *Store) UpdateSSHProject(projID, name string, cfg SSHConfig) *Project {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	p := s.findProjectLocked(projID)
+	if p == nil {
+		return nil
+	}
+	cfg = normalizeSSHConfig(cfg)
+	if n := strings.TrimSpace(name); n != "" {
+		p.Name = n
+	}
+	p.Kind = ProjectSSH
+	p.Path = cfg.BasePath
+	sshCopy := cfg
+	p.SSH = &sshCopy
+	return p
+}
+
+func normalizeSSHConfig(cfg SSHConfig) SSHConfig {
+	cfg.Host = strings.TrimSpace(cfg.Host)
+	cfg.User = strings.TrimSpace(cfg.User)
+	cfg.KeyPath = strings.TrimSpace(cfg.KeyPath)
+	cfg.BasePath = strings.TrimSpace(cfg.BasePath)
+	if cfg.BasePath == "" {
+		cfg.BasePath = "/"
+	}
+	var cleaned []string
+	seen := make(map[string]bool)
+	for _, wp := range cfg.WritePaths {
+		wp = strings.TrimSpace(wp)
+		if wp == "" || seen[wp] {
+			continue
+		}
+		seen[wp] = true
+		cleaned = append(cleaned, wp)
+	}
+	cfg.WritePaths = cleaned
+	return cfg
 }
 
 func (s *Store) RenameProject(projID, newName string) {

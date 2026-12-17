@@ -42,11 +42,13 @@ type Event struct {
 
 // SendOptions configures a single prompt turn against a Provider.
 type SendOptions struct {
-	WorkDir      string
-	SessionID    string
-	Model        string
-	Mode         string   // "acceptEdits", "plan", "bypassPermissions", "default"
-	AllowedTools []string // e.g. ["WebSearch", "WebFetch", "Bash(git status)"]
+	WorkDir            string
+	SessionID          string
+	Model              string
+	Mode               string   // "acceptEdits", "plan", "bypassPermissions", "default"
+	AllowedTools       []string // e.g. ["WebSearch", "WebFetch", "Bash(git status)"]
+	MCPConfigPath      string   // optional path to --mcp-config JSON (e.g. embedded SSH/SFTP bridge)
+	AppendSystemPrompt string   // optional extra system prompt instructions appended to the turn
 }
 
 // Provider is the interface implemented by each coding agent CLI backend
