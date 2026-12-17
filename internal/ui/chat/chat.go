@@ -90,10 +90,13 @@ func (e *pasteAwareEntry) TypedShortcut(s fyne.Shortcut) {
 
 // Callbacks connects the chat view to the window controller.
 type Callbacks struct {
-	OnSend         func(prompt, mode, model string, attachments []string)
-	OnStop         func()
-	OnOpenFile     func(relPath string)
-	OnApproveTools func(tools []string, always bool)
+	OnSend           func(prompt, mode, model string, attachments []string)
+	OnStop           func()
+	OnOpenFile       func(relPath string)
+	OnApproveTools   func(tools []string, always bool)
+	OnSelectProvider   func(providerID agent.ProviderID)
+	OnHandoff          func(targetProvider agent.ProviderID)
+	OnTogglePlaywright func(enabled bool)
 }
 
 // Panel renders the scrollable agent conversation timeline and bottom prompt composer.
@@ -104,14 +107,22 @@ type Panel struct {
 	list   *fyne.Container
 	scroll *container.Scroll
 
-	promptEntry *pasteAwareEntry
-	modeSelect  *widget.Select
-	modelSelect *widget.Select
-	sendBtn     *widget.Button
-	metaLabel   *widget.Label
-	attachBox   *fyne.Container
-	pendingAtts []string
+	promptEntry    *pasteAwareEntry
+	providerSelect *widget.Select
+	modeSelect     *widget.Select
+	modelSelect    *widget.Select
+	playwrightBtn  *widget.Button
+	playwrightOn   bool
+	sendBtn        *widget.Button
+	metaLabel      *widget.Label
+	attachBox      *fyne.Container
+	pendingAtts    []string
 
+	activeProvider  agent.ProviderMeta
+	suppressProvCB  bool
+	hasMessages     bool
+	activeChatID    string
+	visibleLimit    int
 	activeWorkDir   string
 	activeIsRemote  bool
 	showingEmpty    bool
@@ -138,7 +149,6 @@ func New(win fyne.Window, cb Callbacks) *Panel {
 
 	p.list = newFitWidthVBox(theme.Padding()*2, func() {
 		if p.scroll != nil {
-			p.scroll.Refresh()
 			if p.stickToBottom {
 				p.scroll.ScrollToBottom()
 			}
@@ -206,18 +216,60 @@ func New(win fyne.Window, cb Callbacks) *Panel {
 	p.attachBox = newFitWidthVBox(4, nil)
 	p.attachBox.Hide()
 
+	providerLabels := []string{"Claude Code", "ChatGPT (Codex)", "Google Gemini"}
+	providerLabelToID := map[string]agent.ProviderID{
+		"Claude Code":     agent.ProviderClaude,
+		"ChatGPT (Codex)": agent.ProviderCodex,
+		"Google Gemini":   agent.ProviderGemini,
+	}
+	p.activeProvider = agent.ProviderMeta{
+		ID:     agent.ProviderClaude,
+		Name:   "Claude Code",
+		Models: []string{"Padrão", "sonnet", "opus", "haiku"},
+	}
+
+	p.providerSelect = widget.NewSelect(providerLabels, func(sel string) {
+		if p.suppressProvCB || p.streaming {
+			return
+		}
+		id, ok := providerLabelToID[sel]
+		if !ok || id == p.activeProvider.ID {
+			return
+		}
+		if p.hasMessages {
+			if p.cb.OnHandoff != nil {
+				p.cb.OnHandoff(id)
+			}
+			return
+		}
+		if p.cb.OnSelectProvider != nil {
+			p.cb.OnSelectProvider(id)
+		}
+	})
+	p.suppressProvCB = true
+	p.providerSelect.SetSelected("Claude Code")
+	p.suppressProvCB = false
+
 	p.modeSelect = widget.NewSelect([]string{"Auto-Edit", "Permitir Tudo", "Plan", "Padrão"}, nil)
 	p.modeSelect.SetSelected("Auto-Edit")
 
 	p.modelSelect = widget.NewSelect([]string{"Padrão", "sonnet", "opus", "haiku"}, nil)
 	p.modelSelect.SetSelected("Padrão")
 
-	p.metaLabel = widget.NewLabel("Claude Code CLI")
+	p.metaLabel = widget.NewLabel("Claude Code")
 	p.metaLabel.Truncation = fyne.TextTruncateEllipsis
 	p.metaLabel.Alignment = fyne.TextAlignTrailing
 
 	attachBtn := widget.NewButtonWithIcon("Anexar", uitheme.IconPaperclip, p.pickAttachmentFile)
 	attachBtn.Importance = widget.LowImportance
+
+	p.playwrightBtn = widget.NewButton("Navegador: OFF", func() {
+		p.SetPlaywrightEnabled(!p.playwrightOn)
+		if p.cb.OnTogglePlaywright != nil {
+			p.cb.OnTogglePlaywright(p.playwrightOn)
+		}
+	})
+	p.playwrightBtn.Importance = widget.LowImportance
 
 	p.sendBtn = widget.NewButtonWithIcon("Enviar", uitheme.IconSend, func() {
 		if p.streaming {
@@ -232,7 +284,7 @@ func New(win fyne.Window, cb Callbacks) *Panel {
 
 	toolbar := container.NewBorder(
 		nil, nil,
-		container.NewHBox(p.modeSelect, p.modelSelect, attachBtn),
+		container.NewHBox(p.providerSelect, p.modeSelect, p.modelSelect, attachBtn, p.playwrightBtn),
 		p.sendBtn,
 		p.metaLabel,
 	)
@@ -455,6 +507,57 @@ func (p *Panel) SetDefaultModel(model string) {
 	}
 }
 
+// SetActiveProvider updates the composer's selected agent, available model list,
+// and visual labels to match the active chat's provider.
+func (p *Panel) SetActiveProvider(meta agent.ProviderMeta, selectedModel string) {
+	p.activeProvider = meta
+	p.suppressProvCB = true
+	p.providerSelect.SetSelected(meta.Name)
+	p.suppressProvCB = false
+
+	models := meta.Models
+	if len(models) == 0 {
+		models = []string{"Padrão"}
+	}
+	p.modelSelect.Options = models
+	found := false
+	for _, m := range models {
+		if m == selectedModel {
+			found = true
+			break
+		}
+	}
+	if selectedModel != "" && found {
+		p.modelSelect.SetSelected(selectedModel)
+	} else {
+		p.modelSelect.SetSelected("Padrão")
+	}
+	p.modelSelect.Refresh()
+	p.metaLabel.SetText(meta.Name)
+}
+
+// SetPromptText pre-fills the prompt composer (e.g. for agent handoff context).
+func (p *Panel) SetPromptText(text string) {
+	p.promptEntry.SetText(text)
+	p.promptEntry.Refresh()
+}
+
+// SetPlaywrightEnabled updates the visual state of the 1-click Playwright toggle button.
+func (p *Panel) SetPlaywrightEnabled(enabled bool) {
+	p.playwrightOn = enabled
+	if p.playwrightBtn == nil {
+		return
+	}
+	if enabled {
+		p.playwrightBtn.SetText("Navegador: ON")
+		p.playwrightBtn.Importance = widget.HighImportance
+	} else {
+		p.playwrightBtn.SetText("Navegador: OFF")
+		p.playwrightBtn.Importance = widget.LowImportance
+	}
+	p.playwrightBtn.Refresh()
+}
+
 func (p *Panel) SetStreaming(active bool) {
 	p.streaming = active
 	if active {
@@ -475,6 +578,10 @@ func (p *Panel) SetMeta(text string) {
 
 // RenderChat replaces the timeline with all persisted messages for the active chat.
 func (p *Panel) RenderChat(proj *store.Project, chat *store.Chat) {
+	// Never wipe out the live streaming card if we are currently streaming into this same chat.
+	if p.streaming && chat != nil && chat.ID == p.activeChatID {
+		return
+	}
 	p.list.Objects = nil
 	p.permCard = nil
 	p.showingEmpty = false
@@ -502,7 +609,12 @@ func (p *Panel) RenderChat(proj *store.Project, chat *store.Chat) {
 
 	p.activeWorkDir = proj.Path
 	p.activeIsRemote = proj.IsRemote()
-	p.promptEntry.SetPlaceHolder(fmt.Sprintf("Pergunte ao Claude Code em %s... (Enter envia • Shift+Enter nova linha)", proj.Name))
+	p.hasMessages = len(chat.Messages) > 0
+	agentName := p.activeProvider.Name
+	if agentName == "" {
+		agentName = uitheme.ProviderDisplayName(chat.EffectiveProvider())
+	}
+	p.promptEntry.SetPlaceHolder(fmt.Sprintf("Pergunte ao %s em %s... (Enter envia • Shift+Enter nova linha)", agentName, proj.Name))
 	p.promptEntry.Refresh()
 
 	p.stickToBottom = true
@@ -511,21 +623,55 @@ func (p *Panel) RenderChat(proj *store.Project, chat *store.Chat) {
 	}
 
 	if len(chat.Messages) == 0 {
+		p.activeChatID = chat.ID
+		p.visibleLimit = 30
 		p.list.Add(p.makeEmptyState(proj))
 		p.showingEmpty = true
 		p.list.Refresh()
 		return
 	}
 
-	for _, m := range chat.Messages {
+	const pageSize = 30
+	if chat.ID != p.activeChatID || p.visibleLimit <= 0 {
+		p.activeChatID = chat.ID
+		p.visibleLimit = pageSize
+	}
+
+	total := len(chat.Messages)
+	start := 0
+	if total > p.visibleLimit {
+		start = total - p.visibleLimit
+	}
+
+	objs := make([]fyne.CanvasObject, 0, (total-start)+1)
+	if start > 0 {
+		remaining := start
+		loadMore := pageSize
+		if remaining < loadMore {
+			loadMore = remaining
+		}
+		projRef := proj
+		chatRef := chat
+		loadBtn := widget.NewButton(
+			fmt.Sprintf("↑ Carregar mais %d mensagens anteriores (%d ocultas)", loadMore, remaining),
+			func() {
+				p.visibleLimit += pageSize
+				p.RenderChat(projRef, chatRef)
+			},
+		)
+		loadBtn.Importance = widget.LowImportance
+		objs = append(objs, container.NewCenter(container.NewPadded(loadBtn)))
+	}
+
+	for _, m := range chat.Messages[start:] {
 		if m.Role == "user" {
-			p.list.Add(p.makeUserCard(m.Text, m.Images))
+			objs = append(objs, p.makeUserCard(m.Text, m.Images))
 		} else {
-			p.list.Add(p.makeAssistantCard(m))
+			objs = append(objs, p.makeAssistantCard(m))
 		}
 	}
+	p.list.Objects = objs
 	p.list.Refresh()
-	p.scroll.Refresh()
 	p.scroll.ScrollToBottom()
 	p.updateScrollBottomVisibility()
 }
@@ -539,7 +685,7 @@ func (p *Panel) BeginLiveTurn(userPrompt string, images []string) {
 	p.list.Add(p.makeUserCard(userPrompt, images))
 
 	p.liveRawText = ""
-	hdr := p.makeAssistantHeader(func() string { return p.liveRawText })
+	hdr := p.makeAssistantHeader(func() string { return p.liveRawText }, nil)
 
 	p.liveThinkLabel = widget.NewLabel("")
 	p.liveThinkLabel.Wrapping = fyne.TextWrapWord
@@ -549,7 +695,8 @@ func (p *Panel) BeginLiveTurn(userPrompt string, images []string) {
 	p.liveToolsAcc = widget.NewAccordion()
 	p.liveToolsAcc.Hide()
 
-	p.liveBodyRT = newEditorialRichText("_Conectando ao Claude Code..._")
+	p.hasMessages = true
+	p.liveBodyRT = newEditorialRichText(fmt.Sprintf("_Conectando ao %s..._", p.activeProvider.Name))
 	p.liveBodyBox = newFitWidthVBox(4, nil, p.liveBodyRT)
 
 	p.liveFilesBox = newFitWidthVBox(4, nil)
@@ -569,7 +716,6 @@ func (p *Panel) BeginLiveTurn(userPrompt string, images []string) {
 		p.liveMetaTxt,
 	)))
 	p.list.Refresh()
-	p.scroll.Refresh()
 	p.scroll.ScrollToBottom()
 }
 
@@ -587,7 +733,6 @@ func (p *Panel) UpdateLiveThinking(thinking string) {
 	p.liveThinkLabel.SetText(thinking)
 	p.liveThinkAcc.Show()
 	p.list.Refresh()
-	p.scroll.Refresh()
 	p.followScrollIfSticky()
 }
 
@@ -604,7 +749,6 @@ func (p *Panel) AddLiveToolCall(tc store.ToolCallRecord) {
 	p.liveToolsAcc.Append(widget.NewAccordionItem(title, body))
 	p.liveToolsAcc.Show()
 	p.list.Refresh()
-	p.scroll.Refresh()
 	p.followScrollIfSticky()
 }
 
@@ -616,7 +760,6 @@ func (p *Panel) UpdateLiveText(markdown string) {
 	p.liveBodyBox.Objects = []fyne.CanvasObject{buildMarkdownBodyWithWindow(markdown, p.win)}
 	p.liveBodyBox.Refresh()
 	p.list.Refresh()
-	p.scroll.Refresh()
 	p.followScrollIfSticky()
 }
 
@@ -735,9 +878,13 @@ func (p *Panel) makeEmptyState(proj *store.Project) fyne.CanvasObject {
 	sub.TextStyle = fyne.TextStyle{Monospace: true}
 	sub.Wrapping = fyne.TextWrapBreak
 
-	hintText := "Envie um prompt abaixo para iniciar uma conversa com o Claude Code neste projeto."
+	agentName := p.activeProvider.Name
+	if agentName == "" {
+		agentName = "Claude Code"
+	}
+	hintText := fmt.Sprintf("Envie um prompt abaixo para iniciar uma conversa com %s neste projeto (ou troque o agente na barra inferior).", agentName)
 	if proj.IsRemote() {
-		hintText = "Projeto remoto SSH/SFTP (Zero Footprint): o Claude Code roda 100% local e acessa o servidor via ponte MCP embutida."
+		hintText = fmt.Sprintf("Projeto remoto SSH/SFTP (Zero Footprint): %s roda 100%% local e acessa o servidor via ponte MCP embutida.", agentName)
 	}
 	hint := widget.NewLabel(hintText)
 	hint.Wrapping = fyne.TextWrapWord
@@ -773,9 +920,96 @@ var pastedContentRegex = regexp.MustCompile(`(?s)<pasted_content[^>]*>(.*?)</pas
 // makeUserCard renders user prompts cleanly, collapsing <pasted_content> blocks
 // and very long walls of text into compact accordions (just like VS Code).
 func (p *Panel) makeUserCard(text string, images []string) fyne.CanvasObject {
-	hdr := canvas.NewText("VOCÊ", uitheme.Cyan)
-	hdr.TextSize = uitheme.FontSizeUI - 2.5
-	hdr.TextStyle = fyne.TextStyle{Bold: true}
+	hdrTxt := canvas.NewText("VOCÊ", uitheme.Cyan)
+	hdrTxt.TextSize = uitheme.FontSizeUI - 2.5
+	hdrTxt.TextStyle = fyne.TextStyle{Bold: true}
+
+	// Extract <pasted_content ...>...</pasted_content> blocks into collapsible accordions.
+	var pastedBlocks []string
+	cleanText := pastedContentRegex.ReplaceAllStringFunc(text, func(match string) string {
+		sub := pastedContentRegex.FindStringSubmatch(match)
+		if len(sub) >= 2 {
+			pastedBlocks = append(pastedBlocks, strings.TrimSpace(sub[1]))
+		}
+		return ""
+	})
+	cleanText = strings.TrimSpace(cleanText)
+
+	var bodySlot *fyne.Container
+	var formattedBody fyne.CanvasObject
+	var selectableBody fyne.CanvasObject
+
+	if cleanText != "" {
+		lines := strings.Split(cleanText, "\n")
+		if len(cleanText) > 700 || len(lines) > 12 {
+			preview := cleanText
+			if len(preview) > 320 {
+				preview = preview[:320] + "…"
+			}
+			rt := widget.NewRichTextFromMarkdown(preview)
+			rt.Wrapping = fyne.TextWrapWord
+			fullEntry := newSelectableText(cleanText, false, fyne.TextWrapWord)
+			fullEntry.SetMinRowsVisible(10)
+			formattedBody = newFitWidthVBox(4, nil, rt, widget.NewAccordion(
+				widget.NewAccordionItem(fmt.Sprintf("Ver mensagem completa (%d linhas)", len(lines)), fullEntry),
+			))
+		} else {
+			rt := widget.NewRichTextFromMarkdown(cleanText)
+			rt.Wrapping = fyne.TextWrapWord
+			formattedBody = rt
+		}
+		bodySlot = newFitWidthVBox(0, nil, formattedBody)
+	}
+
+	var hdr fyne.CanvasObject = hdrTxt
+	if p.win != nil && cleanText != "" {
+		actions := container.NewHBox()
+		if bodySlot != nil {
+			selecting := false
+			var selBtn *widget.Button
+			selBtn = widget.NewButton("Selecionar", func() {
+				selecting = !selecting
+				if selecting {
+					selBtn.SetText("Formatado")
+					if selectableBody == nil {
+						se := newSelectableText(cleanText, false, fyne.TextWrapWord)
+						lines := strings.Count(cleanText, "\n") + 2
+						if lines < 3 {
+							lines = 3
+						}
+						if lines > 16 {
+							lines = 16
+						}
+						se.SetMinRowsVisible(lines)
+						selectableBody = se
+					}
+					bodySlot.Objects = []fyne.CanvasObject{selectableBody}
+				} else {
+					selBtn.SetText("Selecionar")
+					bodySlot.Objects = []fyne.CanvasObject{formattedBody}
+				}
+				bodySlot.Refresh()
+				p.list.Refresh()
+			})
+			selBtn.Importance = widget.LowImportance
+			actions.Add(selBtn)
+		}
+
+		rawCopy := cleanText
+		var copyBtn *widget.Button
+		copyBtn = widget.NewButton("Copiar", func() {
+			p.win.Clipboard().SetContent(rawCopy)
+			copyBtn.SetText("Copiado")
+			time.AfterFunc(1500*time.Millisecond, func() {
+				fyne.Do(func() {
+					copyBtn.SetText("Copiar")
+				})
+			})
+		})
+		copyBtn.Importance = widget.LowImportance
+		actions.Add(copyBtn)
+		hdr = container.NewBorder(nil, nil, container.NewCenter(hdrTxt), actions)
+	}
 
 	items := []fyne.CanvasObject{hdr}
 
@@ -796,38 +1030,8 @@ func (p *Panel) makeUserCard(text string, images []string) fyne.CanvasObject {
 		items = append(items, attRow)
 	}
 
-	// Extract <pasted_content ...>...</pasted_content> blocks into collapsible accordions.
-	var pastedBlocks []string
-	cleanText := pastedContentRegex.ReplaceAllStringFunc(text, func(match string) string {
-		sub := pastedContentRegex.FindStringSubmatch(match)
-		if len(sub) >= 2 {
-			pastedBlocks = append(pastedBlocks, strings.TrimSpace(sub[1]))
-		}
-		return ""
-	})
-	cleanText = strings.TrimSpace(cleanText)
-
-	if cleanText != "" {
-		lines := strings.Split(cleanText, "\n")
-		if len(cleanText) > 700 || len(lines) > 12 {
-			preview := cleanText
-			if len(preview) > 320 {
-				preview = preview[:320] + "…"
-			}
-			rt := widget.NewRichTextFromMarkdown(preview)
-			rt.Wrapping = fyne.TextWrapWord
-			items = append(items, rt)
-
-			fullLbl := widget.NewLabel(cleanText)
-			fullLbl.Wrapping = fyne.TextWrapWord
-			items = append(items, widget.NewAccordion(
-				widget.NewAccordionItem(fmt.Sprintf("Ver mensagem completa (%d linhas)", len(lines)), fullLbl),
-			))
-		} else {
-			rt := widget.NewRichTextFromMarkdown(cleanText)
-			rt.Wrapping = fyne.TextWrapWord
-			items = append(items, rt)
-		}
+	if bodySlot != nil {
+		items = append(items, bodySlot)
 	}
 
 	if len(pastedBlocks) > 0 {
@@ -849,11 +1053,16 @@ func (p *Panel) makeUserCard(text string, images []string) fyne.CanvasObject {
 	return makeCard(uitheme.UserCard, uitheme.BorderAccent, newFitWidthVBox(4, nil, items...))
 }
 
-func (p *Panel) makeAssistantHeader(getText func() string) fyne.CanvasObject {
-	dot := canvas.NewCircle(uitheme.Primary)
+func (p *Panel) makeAssistantHeader(getText func() string, onToggleSelect func(selecting bool)) fyne.CanvasObject {
+	provID := string(p.activeProvider.ID)
+	provName := p.activeProvider.Name
+	if provName == "" {
+		provName = "Claude Code"
+	}
+	dot := canvas.NewCircle(uitheme.ProviderColor(provID))
 	dotBox := container.NewGridWrap(fyne.NewSize(8, 8), dot)
 
-	hdrTxt := canvas.NewText("Claude Code", uitheme.Muted)
+	hdrTxt := canvas.NewText(provName, uitheme.ProviderColor(provID))
 	hdrTxt.TextSize = uitheme.FontSizeUI - 1.5
 	hdrTxt.TextStyle = fyne.TextStyle{Bold: true}
 
@@ -862,6 +1071,24 @@ func (p *Panel) makeAssistantHeader(getText func() string) fyne.CanvasObject {
 	if p.win == nil || getText == nil {
 		return left
 	}
+
+	actions := container.NewHBox()
+	if onToggleSelect != nil {
+		selecting := false
+		var selBtn *widget.Button
+		selBtn = widget.NewButton("Selecionar", func() {
+			selecting = !selecting
+			if selecting {
+				selBtn.SetText("Formatado")
+			} else {
+				selBtn.SetText("Selecionar")
+			}
+			onToggleSelect(selecting)
+		})
+		selBtn.Importance = widget.LowImportance
+		actions.Add(selBtn)
+	}
+
 	var copyBtn *widget.Button
 	copyBtn = widget.NewButton("Copiar", func() {
 		txt := strings.TrimSpace(getText())
@@ -877,7 +1104,8 @@ func (p *Panel) makeAssistantHeader(getText func() string) fyne.CanvasObject {
 		})
 	})
 	copyBtn.Importance = widget.LowImportance
-	return container.NewBorder(nil, nil, left, copyBtn)
+	actions.Add(copyBtn)
+	return container.NewBorder(nil, nil, left, actions)
 }
 
 func makeEditorialAssistantContainer(content fyne.CanvasObject) fyne.CanvasObject {
@@ -895,7 +1123,39 @@ func makeEditorialAssistantContainer(content fyne.CanvasObject) fyne.CanvasObjec
 
 func (p *Panel) makeAssistantCard(m store.Message) fyne.CanvasObject {
 	rawText := m.Text
-	hdr := p.makeAssistantHeader(func() string { return rawText })
+
+	var bodySlot *fyne.Container
+	var formattedBody fyne.CanvasObject
+	var selectableBody fyne.CanvasObject
+	var toggleFn func(bool)
+
+	if m.Text != "" {
+		formattedBody = buildMarkdownBodyWithWindow(m.Text, p.win)
+		bodySlot = newFitWidthVBox(0, nil, formattedBody)
+		toggleFn = func(selecting bool) {
+			if selecting {
+				if selectableBody == nil {
+					se := newSelectableText(rawText, false, fyne.TextWrapWord)
+					lines := strings.Count(rawText, "\n") + 2
+					if lines < 4 {
+						lines = 4
+					}
+					if lines > 22 {
+						lines = 22
+					}
+					se.SetMinRowsVisible(lines)
+					selectableBody = se
+				}
+				bodySlot.Objects = []fyne.CanvasObject{selectableBody}
+			} else {
+				bodySlot.Objects = []fyne.CanvasObject{formattedBody}
+			}
+			bodySlot.Refresh()
+			p.list.Refresh()
+		}
+	}
+
+	hdr := p.makeAssistantHeader(func() string { return rawText }, toggleFn)
 
 	items := []fyne.CanvasObject{hdr}
 
@@ -923,8 +1183,8 @@ func (p *Panel) makeAssistantCard(m store.Message) fyne.CanvasObject {
 		items = append(items, widget.NewAccordion(accItems...))
 	}
 
-	if m.Text != "" {
-		items = append(items, buildMarkdownBodyWithWindow(m.Text, p.win))
+	if bodySlot != nil {
+		items = append(items, bodySlot)
 	}
 
 	if files := extractProjectFiles(p.activeWorkDir, p.activeIsRemote, m.Text, m.ToolCalls); len(files) > 0 {

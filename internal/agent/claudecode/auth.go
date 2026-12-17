@@ -12,16 +12,18 @@ import (
 	"strings"
 	"time"
 
+	"go-agents-go/internal/agent"
+	"go-agents-go/internal/agent/proc"
 	"go-agents-go/internal/secrets"
 )
 
-// AuthKind describes how Claude Code is currently authenticated.
-type AuthKind string
+// AuthKind aliases agent.AuthKind for backward compatibility.
+type AuthKind = agent.AuthKind
 
 const (
-	AuthNone    AuthKind = "Não autenticado"
-	AuthAccount AuthKind = "Autenticado via Conta"
-	AuthAPIKey  AuthKind = "Autenticado via API Key"
+	AuthNone    = agent.AuthNone
+	AuthAccount = agent.AuthAccount
+	AuthAPIKey  = agent.AuthAPIKey
 )
 
 // DetectBinary searches customPath, PATH, and standard Linux/Windows install directories.
@@ -176,7 +178,7 @@ func StartInteractiveLogin(ctx context.Context, binPath string, onStatus func(st
 		if !opened {
 			if u := urlRegex.FindString(line); u != "" {
 				opened = true
-				openBrowserURL(u)
+				proc.OpenBrowserURL(u)
 				if onStatus != nil {
 					onStatus("Navegador aberto para autenticação Anthropic...")
 				}

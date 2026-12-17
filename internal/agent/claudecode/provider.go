@@ -35,8 +35,31 @@ func (p *Provider) SetCustomBinary(path string) {
 	p.mu.Unlock()
 }
 
+func (p *Provider) ID() agent.ProviderID {
+	return agent.ProviderClaude
+}
+
 func (p *Provider) Name() string {
 	return "Claude Code"
+}
+
+func (p *Provider) Meta() agent.ProviderMeta {
+	return agent.ProviderMeta{
+		ID:                   agent.ProviderClaude,
+		Name:                 "Claude Code",
+		ShortName:            "Claude",
+		Badge:                "CLAUDE",
+		Description:          "Agente oficial da Anthropic para edição, refatoração e depuração de código.",
+		NPMPackage:           "@anthropic-ai/claude-code",
+		LoginLabel:           "Conectar Conta Anthropic (Navegador)",
+		APIKeyEnv:            "ANTHROPIC_API_KEY",
+		APIKeyPlaceholder:    "sk-ant-api03-... (salva no cofre seguro do SO)",
+		VaultKey:             secrets.AnthropicAPIKey,
+		Models:               []string{"Padrão", "sonnet", "opus", "haiku"},
+		SupportsResume:       true,
+		SupportsMCP:          true,
+		SupportsAllowedTools: true,
+	}
 }
 
 // Available checks whether the `claude` CLI is installed and reachable.
@@ -48,9 +71,21 @@ func (p *Provider) Available() (string, bool) {
 }
 
 // AuthStatus returns the current authentication state.
-func (p *Provider) AuthStatus() AuthKind {
+func (p *Provider) AuthStatus() agent.AuthKind {
 	bin, _ := p.Available()
 	return CheckAuth(bin, p.vault)
+}
+
+// TestConnection verifies the CLI version and authentication state.
+func (p *Provider) TestConnection(ctx context.Context) (string, error) {
+	bin, _ := p.Available()
+	return TestConnection(ctx, bin, p.vault)
+}
+
+// StartInteractiveLogin starts `claude auth login` and opens the OAuth URL in the browser.
+func (p *Provider) StartInteractiveLogin(ctx context.Context, onStatus func(string)) error {
+	bin, _ := p.Available()
+	return StartInteractiveLogin(ctx, bin, onStatus)
 }
 
 func buildArgs(prompt string, opts agent.SendOptions) []string {
@@ -73,6 +108,17 @@ func buildArgs(prompt string, opts agent.SendOptions) []string {
 	}
 	if opts.AppendSystemPrompt != "" {
 		args = append(args, "--append-system-prompt", opts.AppendSystemPrompt)
+	}
+	if len(opts.ExtraDirs) > 0 {
+		seenDir := make(map[string]bool, len(opts.ExtraDirs))
+		for _, d := range opts.ExtraDirs {
+			d = strings.TrimSpace(d)
+			if d == "" || seenDir[d] {
+				continue
+			}
+			seenDir[d] = true
+			args = append(args, "--add-dir", d)
+		}
 	}
 	if opts.Mode != "bypassPermissions" && len(opts.AllowedTools) > 0 {
 		seen := make(map[string]bool, len(opts.AllowedTools))

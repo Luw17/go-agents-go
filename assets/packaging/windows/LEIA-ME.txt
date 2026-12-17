@@ -1,0 +1,17 @@
+Go Agents Go! v1.0.0 — Windows (x64)
+=====================================
+
+Como instalar (recomendado):
+  1. Extraia este arquivo ZIP em qualquer pasta.
+  2. De dois cliques em "Instalar-Go-Agents-Go.bat".
+  3. Ele instala em %LOCALAPPDATA%\Programs\Go Agents Go, cria atalhos
+     no Menu Iniciar e na Area de Trabalho e ja abre o aplicativo.
+
+Uso portatil (sem instalar):
+  - Basta dar dois cliques diretamente em "go-agents-go.exe".
+
+Primeiros passos no app:
+  - Abra Configuracoes (engrenagem no topo direito) -> "Agentes & Auth".
+  - Escolha Claude Code, ChatGPT (Codex) ou Google Gemini:
+    * Se o CLI ainda nao estiver instalado, clique em "Instalar CLI automaticamente (1 clique)".
+    * Clique em "Conectar Conta (Navegador)" ou informe sua API Key (salva no Cofre do Windows).

@@ -31,9 +31,10 @@ type Callbacks struct {
 	OnImportClaude func(projID string)
 	OnRenameProj   func(projID string)
 	OnMoveProj     func(projID string)
-	OnRemoveProj   func(projID string)
-	OnNewChat      func(projID string)
-	OnSelectChat   func(projID, chatID string)
+	OnRemoveProj          func(projID string)
+	OnNewChat             func(projID string)
+	OnNewChatWithProvider func(projID, providerID string)
+	OnSelectChat          func(projID, chatID string)
 	OnRenameChat   func(projID, chatID string)
 	OnDeleteChat   func(projID, chatID string)
 }
@@ -316,6 +317,22 @@ func (p *Panel) renderProjectBlock(proj *store.Project, activeProjID, activeChat
 		}
 		items = append(items,
 			fyne.NewMenuItemSeparator(),
+			fyne.NewMenuItem("Novo chat com Claude Code", func() {
+				if p.cb.OnNewChatWithProvider != nil {
+					p.cb.OnNewChatWithProvider(pr.ID, "claude")
+				}
+			}),
+			fyne.NewMenuItem("Novo chat com ChatGPT (Codex)", func() {
+				if p.cb.OnNewChatWithProvider != nil {
+					p.cb.OnNewChatWithProvider(pr.ID, "codex")
+				}
+			}),
+			fyne.NewMenuItem("Novo chat com Google Gemini", func() {
+				if p.cb.OnNewChatWithProvider != nil {
+					p.cb.OnNewChatWithProvider(pr.ID, "gemini")
+				}
+			}),
+			fyne.NewMenuItemSeparator(),
 			fyne.NewMenuItem("Renomear projeto", func() {
 				if p.cb.OnRenameProj != nil {
 					p.cb.OnRenameProj(pr.ID)
@@ -362,6 +379,11 @@ func (p *Panel) renderProjectBlock(proj *store.Project, activeProjID, activeChat
 				chatBtn.Importance = widget.LowImportance
 			}
 
+			provID := ch.EffectiveProvider()
+			badgeTxt := canvas.NewText(uitheme.ProviderShortBadge(provID), uitheme.ProviderColor(provID))
+			badgeTxt.TextSize = uitheme.FontSizeUI - 3.5
+			badgeTxt.TextStyle = fyne.TextStyle{Bold: true}
+
 			timeTxt := canvas.NewText(formatRelTime(ch.UpdatedAt), uitheme.Muted)
 			timeTxt.TextSize = uitheme.FontSizeUI - 3
 
@@ -389,7 +411,7 @@ func (p *Panel) renderProjectBlock(proj *store.Project, activeProjID, activeChat
 			p.projectsBox.Add(container.NewBorder(
 				nil, nil,
 				chatIndent,
-				container.NewHBox(container.NewCenter(timeTxt), chatMore),
+				container.NewHBox(container.NewCenter(badgeTxt), container.NewCenter(timeTxt), chatMore),
 				chatBtn,
 			))
 		}

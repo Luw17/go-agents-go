@@ -54,16 +54,19 @@ func (l *fitWidthVBoxLayout) Layout(objects []fyne.CanvasObject, size fyne.Size)
 		return
 	}
 
-	// Pass 1: resize visible children to the target width so wrapping widgets
-	// (RichText, Label, tables, flow rows) recompute their wrapped height.
+	// Pass 1: only resize visible children whose width actually changed, so nested
+	// fitWidthVBoxLayout containers avoid exponential O(2^depth) relayout cascades.
 	for _, o := range objects {
 		if !o.Visible() {
 			continue
 		}
-		o.Resize(fyne.NewSize(w, o.MinSize().Height))
+		cur := o.Size()
+		if absf(cur.Width-w) > 0.5 {
+			o.Resize(fyne.NewSize(w, o.MinSize().Height))
+		}
 	}
 
-	// Pass 2: position children using their updated heights.
+	// Pass 2: position children using their updated heights, skipping redundant resizes.
 	var y float32
 	visible := 0
 	for _, o := range objects {
@@ -74,8 +77,14 @@ func (l *fitWidthVBoxLayout) Layout(objects []fyne.CanvasObject, size fyne.Size)
 			y += l.padding
 		}
 		h := o.MinSize().Height
-		o.Move(fyne.NewPos(0, y))
-		o.Resize(fyne.NewSize(w, h))
+		pos := fyne.NewPos(0, y)
+		if o.Position() != pos {
+			o.Move(pos)
+		}
+		cur := o.Size()
+		if absf(cur.Width-w) > 0.5 || absf(cur.Height-h) > 0.5 {
+			o.Resize(fyne.NewSize(w, h))
+		}
 		y += h
 		visible++
 	}
@@ -571,24 +580,53 @@ func makeVSpacer(h float32) fyne.CanvasObject {
 	return r
 }
 
+// selectableTextEntry is a read-only multiline Entry that allows mouse drag
+// selection, double-click word selection, Ctrl+C, and Ctrl+A while blocking edits.
+type selectableTextEntry struct {
+	widget.Entry
+}
+
+func newSelectableText(text string, mono bool, wrap fyne.TextWrap) *selectableTextEntry {
+	e := &selectableTextEntry{}
+	e.MultiLine = true
+	e.Wrapping = wrap
+	e.TextStyle = fyne.TextStyle{Monospace: mono}
+	e.Text = text
+	e.ExtendBaseWidget(e)
+	return e
+}
+
+func (e *selectableTextEntry) TypedRune(_ rune) {}
+
+func (e *selectableTextEntry) TypedKey(ev *fyne.KeyEvent) {
+	switch ev.Name {
+	case fyne.KeyLeft, fyne.KeyRight, fyne.KeyUp, fyne.KeyDown,
+		fyne.KeyHome, fyne.KeyEnd, fyne.KeyPageUp, fyne.KeyPageDown:
+		e.Entry.TypedKey(ev)
+	}
+}
+
+func (e *selectableTextEntry) TypedShortcut(s fyne.Shortcut) {
+	switch s.(type) {
+	case *fyne.ShortcutCopy, *fyne.ShortcutSelectAll:
+		e.Entry.TypedShortcut(s)
+	}
+}
+
 // buildCodeBlockCard renders a fenced code block (or ASCII tree) inside a clean elevated
-// charcoal container with horizontal scrolling and a one-click Copy button.
+// charcoal container with mouse text selection, horizontal scrolling, and a one-click Copy button.
 func buildCodeBlockCard(lang, code string, win fyne.Window) fyne.CanvasObject {
-	codeTxt := widget.NewRichText(&widget.TextSegment{
-		Text: code,
-		Style: widget.RichTextStyle{
-			ColorName: uitheme.ColorNameBodyText,
-			TextStyle: fyne.TextStyle{Monospace: true},
-			SizeName:  theme.SizeNameText,
-		},
-	})
-	codeTxt.Wrapping = fyne.TextWrapOff
+	codeEntry := newSelectableText(code, true, fyne.TextWrapOff)
+	lines := strings.Count(code, "\n") + 1
+	if lines < 1 {
+		lines = 1
+	}
+	if lines > 24 {
+		lines = 24
+	}
+	codeEntry.SetMinRowsVisible(lines)
 
-	// Add bottom padding inside HScroll so the horizontal scrollbar never overlaps the last line.
-	hScroll := container.NewHScroll(container.NewPadded(codeTxt))
-	hScroll.SetMinSize(fyne.NewSize(0, codeTxt.MinSize().Height+theme.Padding()*2+14))
-
-	var content fyne.CanvasObject = hScroll
+	var content fyne.CanvasObject = codeEntry
 	if lang != "" || win != nil {
 		var left fyne.CanvasObject
 		if lang != "" {
@@ -619,7 +657,7 @@ func buildCodeBlockCard(lang, code string, win fyne.Window) fyne.CanvasObject {
 
 		if lang != "" || right != nil {
 			topBar := container.NewBorder(nil, nil, left, right)
-			content = newFitWidthVBox(2, nil, topBar, hScroll)
+			content = newFitWidthVBox(2, nil, topBar, codeEntry)
 		}
 	}
 

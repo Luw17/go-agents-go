@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"go-agents-go/internal/attachments"
 )
 
 func isImageFile(p string) bool {
@@ -108,13 +110,10 @@ func pasteWindowsClipboard() ([]string, bool) {
 	}
 
 	// 2. Check clipboard image
-	cfgDir, err := os.UserConfigDir()
-	if err != nil {
-		cfgDir = os.TempDir()
-	}
-	attachDir := filepath.Join(cfgDir, "go-agents-go", "attachments")
+	attachDir := attachments.Dir()
 	_ = os.MkdirAll(attachDir, 0o755)
-	outPath := filepath.Join(attachDir, fmt.Sprintf("print-%s.png", time.Now().Format("150405")))
+	now := time.Now()
+	outPath := filepath.Join(attachDir, fmt.Sprintf("print-%s-%03d.png", now.Format("20060102-150405"), now.Nanosecond()/1e6))
 	script := fmt.Sprintf(`$img = Get-Clipboard -Format Image; if ($img -eq $null) { exit 1 }; $img.Save('%s', [System.Drawing.Imaging.ImageFormat]::Png)`, outPath)
 	if err := exec.Command("powershell", "-NoProfile", "-Command", script).Run(); err == nil {
 		return []string{outPath}, true
@@ -142,17 +141,5 @@ func parseURIList(raw string) []string {
 }
 
 func writeAttachmentBytes(data []byte, ext string) (string, error) {
-	cfgDir, err := os.UserConfigDir()
-	if err != nil {
-		cfgDir = os.TempDir()
-	}
-	attachDir := filepath.Join(cfgDir, "go-agents-go", "attachments")
-	if err := os.MkdirAll(attachDir, 0o755); err != nil {
-		return "", err
-	}
-	outPath := filepath.Join(attachDir, fmt.Sprintf("print-%s%s", time.Now().Format("150405"), ext))
-	if err := os.WriteFile(outPath, data, 0o644); err != nil {
-		return "", err
-	}
-	return outPath, nil
+	return attachments.SaveBytes(data, ext)
 }

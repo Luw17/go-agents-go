@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io/fs"
 	"os"
@@ -10,7 +11,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
+
+const gitCmdTimeout = 5 * time.Second
 
 // FileEntry represents a file inside a project directory.
 type FileEntry struct {
@@ -52,7 +56,9 @@ var ignoredDirs = map[string]bool{
 
 // GitBranch returns the active git branch name for dir, or "" if not a git repo.
 func GitBranch(dir string) string {
-	cmd := exec.Command("git", "rev-parse", "--abbrev-ref", "HEAD")
+	ctx, cancel := context.WithTimeout(context.Background(), gitCmdTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "rev-parse", "--abbrev-ref", "HEAD")
 	cmd.Dir = dir
 	out, err := cmd.Output()
 	if err != nil {
@@ -63,7 +69,9 @@ func GitBranch(dir string) string {
 
 // GitStatus returns a map of relative path (slash-separated) -> short status ("M", "A", "D", "?").
 func GitStatus(dir string) map[string]string {
-	cmd := exec.Command("git", "status", "--porcelain")
+	ctx, cancel := context.WithTimeout(context.Background(), gitCmdTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "status", "--porcelain")
 	cmd.Dir = dir
 	out, err := cmd.Output()
 	if err != nil {
@@ -215,12 +223,16 @@ func OpenExternalSSH(editorCmd, host, user, basePath string) error {
 
 // GitDiff returns parsed unified diff lines (working tree + staged) and count of changed files.
 func GitDiff(dir string) ([]DiffLine, int) {
-	cmd := exec.Command("git", "diff", "HEAD", "--no-color")
+	ctx, cancel := context.WithTimeout(context.Background(), gitCmdTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "diff", "HEAD", "--no-color")
 	cmd.Dir = dir
 	out, err := cmd.Output()
 	if err != nil || len(bytes.TrimSpace(out)) == 0 {
 		// Fallback to unstaged diff (e.g. repo with no commits yet).
-		cmd2 := exec.Command("git", "diff", "--no-color")
+		ctx2, cancel2 := context.WithTimeout(context.Background(), gitCmdTimeout)
+		defer cancel2()
+		cmd2 := exec.CommandContext(ctx2, "git", "diff", "--no-color")
 		cmd2.Dir = dir
 		out, _ = cmd2.Output()
 	}

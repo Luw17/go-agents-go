@@ -22,6 +22,11 @@ const (
 	serviceName    = "go-agents-go"
 	accountKey     = "anthropic_api_key"
 	keyringTimeout = 1500 * time.Millisecond
+
+	// Named vault keys for each supported agent provider's optional API key.
+	AnthropicAPIKey = "anthropic_api_key"
+	OpenAIAPIKey    = "openai_api_key"
+	GeminiAPIKey    = "gemini_api_key"
 )
 
 // Vault stores sensitive credentials in the OS native keyring (GNOME Keyring /

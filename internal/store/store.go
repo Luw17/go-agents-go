@@ -37,12 +37,21 @@ type Message struct {
 type Chat struct {
 	ID           string    `json:"id"`
 	Title        string    `json:"title"`
-	SessionID    string    `json:"session_id,omitempty"` // Claude Code --resume ID
+	Provider     string    `json:"provider,omitempty"` // "claude", "codex", "gemini" (empty => "claude")
+	SessionID    string    `json:"session_id,omitempty"`
 	Model        string    `json:"model,omitempty"`
 	Mode         string    `json:"mode,omitempty"`
 	AllowedTools []string  `json:"allowed_tools,omitempty"` // per-chat granted tool permissions
 	Messages     []Message `json:"messages"`
 	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+// EffectiveProvider returns the normalized provider ID for this chat, defaulting to "claude".
+func (c *Chat) EffectiveProvider() string {
+	if c == nil || strings.TrimSpace(c.Provider) == "" {
+		return "claude"
+	}
+	return strings.TrimSpace(c.Provider)
 }
 
 // Group organizes related projects in the sidebar (e.g. "Cliente X", "Pessoal").
@@ -108,24 +117,73 @@ func (p *Project) DisplayLocation() string {
 	return p.Path
 }
 
+// ProviderConfig stores per-provider non-secret settings (binary override, default model, allowed tools).
+type ProviderConfig struct {
+	BinaryPath   string   `json:"binary_path,omitempty"`
+	DefaultModel string   `json:"default_model,omitempty"`
+	AllowedTools []string `json:"allowed_tools,omitempty"`
+}
+
 // Preferences holds user-editable UI & runtime settings (never secrets/tokens).
 type Preferences struct {
-	ThemeMode        string  `json:"theme_mode"`        // "dark" or "light"
-	SurfacePalette   string  `json:"surface_palette"`   // "midnight", "obsidian", "slate", "nord", "light_clean", "light_warm"
-	Accent           string  `json:"accent"`            // "indigo", "blue", "emerald", "amber", "rose", "purple", "cyan", "neutral"
-	IconColor        string  `json:"icon_color"`        // "auto", "light", "muted", "accent", "cyan", "amber", "emerald", "dark"
-	FontSize         string  `json:"font_size"`         // legacy fallback: "small", "medium", "large"
-	FontSizePx       float32 `json:"font_size_px"`      // 11..20 (default 13)
-	CodeFontSizePx   float32 `json:"code_font_size_px"` // 10..18 (default 12)
-	ExternalEditor   string   `json:"external_editor"`   // e.g. "code", "cursor", "zed"
-	ClaudeBinary     string   `json:"claude_binary"`     // optional custom path to claude binary
-	DefaultModel     string   `json:"default_model"`     // optional model override
-	AllowedTools     []string `json:"allowed_tools,omitempty"` // global pre-approved Claude Code tools
-	SidebarVisible   bool     `json:"sidebar_visible"`
-	InspectorVisible bool    `json:"inspector_visible"`
-	MainSplitOffset  float64 `json:"main_split_offset"`
-	RightSplitOffset float64 `json:"right_split_offset"`
-	FocusedProjectID string  `json:"focused_project_id,omitempty"`
+	ThemeMode        string                    `json:"theme_mode"`        // "dark" or "light"
+	SurfacePalette   string                    `json:"surface_palette"`   // "midnight", "obsidian", "slate", "nord", "light_clean", "light_warm"
+	Accent           string                    `json:"accent"`            // "indigo", "blue", "emerald", "amber", "rose", "purple", "cyan", "neutral"
+	IconColor        string                    `json:"icon_color"`        // "auto", "light", "muted", "accent", "cyan", "amber", "emerald", "dark"
+	FontSize         string                    `json:"font_size"`         // legacy fallback: "small", "medium", "large"
+	FontSizePx       float32                   `json:"font_size_px"`      // 11..20 (default 13)
+	CodeFontSizePx   float32                   `json:"code_font_size_px"` // 10..18 (default 12)
+	ExternalEditor   string                    `json:"external_editor"`   // e.g. "code", "cursor", "zed"
+	DefaultProvider  string                    `json:"default_provider,omitempty"`
+	Providers        map[string]ProviderConfig `json:"providers,omitempty"`
+	ClaudeBinary     string                    `json:"claude_binary"`           // legacy mirror for claude binary
+	DefaultModel     string                    `json:"default_model"`           // legacy mirror for claude default model
+	AllowedTools     []string                  `json:"allowed_tools,omitempty"` // legacy mirror for claude allowed tools
+	SidebarVisible     bool                      `json:"sidebar_visible"`
+	InspectorVisible   bool                      `json:"inspector_visible"`
+	MainSplitOffset    float64                   `json:"main_split_offset"`
+	RightSplitOffset   float64                   `json:"right_split_offset"`
+	FocusedProjectID   string                    `json:"focused_project_id,omitempty"`
+	AttachmentMaxDays  int                       `json:"attachment_max_days"`            // -1 = never expire by age; 0 => default 30
+	AttachmentMaxMB    int                       `json:"attachment_max_mb"`              // -1 = no size limit; 0 => default 200
+	PlaywrightEnabled  bool                      `json:"playwright_enabled,omitempty"`   // enable @playwright/mcp browser automation
+	PlaywrightHeadless bool                      `json:"playwright_headless,omitempty"`  // run Playwright browser invisibly
+}
+
+// ProviderPrefs returns the stored config for providerID (migrating legacy Claude fields when needed).
+func (p *Preferences) ProviderPrefs(providerID string) ProviderConfig {
+	if p == nil {
+		return ProviderConfig{}
+	}
+	if p.Providers != nil {
+		if cfg, ok := p.Providers[providerID]; ok {
+			return cfg
+		}
+	}
+	if providerID == "claude" {
+		return ProviderConfig{
+			BinaryPath:   p.ClaudeBinary,
+			DefaultModel: p.DefaultModel,
+			AllowedTools: append([]string(nil), p.AllowedTools...),
+		}
+	}
+	return ProviderConfig{}
+}
+
+// SetProviderPrefs updates per-provider settings and keeps legacy Claude fields in sync.
+func (p *Preferences) SetProviderPrefs(providerID string, cfg ProviderConfig) {
+	if p == nil || strings.TrimSpace(providerID) == "" {
+		return
+	}
+	if p.Providers == nil {
+		p.Providers = make(map[string]ProviderConfig)
+	}
+	p.Providers[providerID] = cfg
+	if providerID == "claude" {
+		p.ClaudeBinary = cfg.BinaryPath
+		p.DefaultModel = cfg.DefaultModel
+		p.AllowedTools = append([]string(nil), cfg.AllowedTools...)
+	}
 }
 
 func DefaultPreferences() Preferences {
@@ -138,10 +196,14 @@ func DefaultPreferences() Preferences {
 		FontSizePx:       13,
 		CodeFontSizePx:   12,
 		ExternalEditor:   "code",
-		SidebarVisible:   true,
-		InspectorVisible: true,
-		MainSplitOffset:  0.22,
-		RightSplitOffset: 0.62,
+		DefaultProvider:  "claude",
+		Providers:        make(map[string]ProviderConfig),
+		SidebarVisible:    true,
+		InspectorVisible:  true,
+		MainSplitOffset:   0.22,
+		RightSplitOffset:  0.62,
+		AttachmentMaxDays: 30,
+		AttachmentMaxMB:   200,
 	}
 }
 
@@ -248,6 +310,27 @@ func (s *Store) normalizePrefs() {
 	}
 	if s.Data.Prefs.RightSplitOffset <= 0.12 || s.Data.Prefs.RightSplitOffset >= 0.96 {
 		s.Data.Prefs.RightSplitOffset = def.RightSplitOffset
+	}
+	if s.Data.Prefs.AttachmentMaxDays == 0 {
+		s.Data.Prefs.AttachmentMaxDays = def.AttachmentMaxDays
+	}
+	if s.Data.Prefs.AttachmentMaxMB == 0 {
+		s.Data.Prefs.AttachmentMaxMB = def.AttachmentMaxMB
+	}
+	if strings.TrimSpace(s.Data.Prefs.DefaultProvider) == "" {
+		s.Data.Prefs.DefaultProvider = "claude"
+	}
+	if s.Data.Prefs.Providers == nil {
+		s.Data.Prefs.Providers = make(map[string]ProviderConfig)
+	}
+	if _, ok := s.Data.Prefs.Providers["claude"]; !ok {
+		if s.Data.Prefs.ClaudeBinary != "" || s.Data.Prefs.DefaultModel != "" || len(s.Data.Prefs.AllowedTools) > 0 {
+			s.Data.Prefs.Providers["claude"] = ProviderConfig{
+				BinaryPath:   s.Data.Prefs.ClaudeBinary,
+				DefaultModel: s.Data.Prefs.DefaultModel,
+				AllowedTools: append([]string(nil), s.Data.Prefs.AllowedTools...),
+			}
+		}
 	}
 }
 
@@ -519,6 +602,10 @@ func (s *Store) RemoveProject(projID string) {
 // --- Chats CRUD ---
 
 func (s *Store) NewChat(projID, title string) *Chat {
+	return s.NewChatWithProvider(projID, title, s.Data.Prefs.DefaultProvider)
+}
+
+func (s *Store) NewChatWithProvider(projID, title, providerID string) *Chat {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -529,9 +616,14 @@ func (s *Store) NewChat(projID, title string) *Chat {
 	if strings.TrimSpace(title) == "" {
 		title = "Novo chat"
 	}
+	providerID = strings.TrimSpace(providerID)
+	if providerID == "" {
+		providerID = "claude"
+	}
 	c := &Chat{
 		ID:        newID("chat"),
 		Title:     title,
+		Provider:  providerID,
 		UpdatedAt: time.Now(),
 	}
 	p.Chats = append([]*Chat{c}, p.Chats...)

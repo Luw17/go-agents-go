@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"image/color"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -21,6 +23,7 @@ import (
 
 	"go-agents-go/internal/agent"
 	"go-agents-go/internal/agent/claudecode"
+	"go-agents-go/internal/attachments"
 	"go-agents-go/internal/mcpbridge"
 	"go-agents-go/internal/remote"
 	"go-agents-go/internal/secrets"
@@ -39,7 +42,7 @@ type App struct {
 	fyneApp   fyne.App
 	store     *store.Store
 	vault     *secrets.Vault
-	provider  *claudecode.Provider
+	providers *agent.Registry
 	remoteMgr *remote.Manager
 
 	mu      sync.Mutex
@@ -73,23 +76,27 @@ type workspaceWindow struct {
 	sidebarVisible   bool
 	inspectorVisible bool
 
-	mu         sync.Mutex
-	cancelTurn context.CancelFunc
+	mu                  sync.Mutex
+	cancelTurn          context.CancelFunc
+	wsGen               atomic.Uint64
+	statusGen           atomic.Uint64
+	lastWorkspaceProjID string
 }
 
-func New(st *store.Store, vault *secrets.Vault, prov *claudecode.Provider) *App {
+func New(st *store.Store, vault *secrets.Vault, reg *agent.Registry) *App {
 	fa := app.NewWithID("dev.goagentsgo.app")
 	fa.SetIcon(uiassets.AppIcon)
 	a := &App{
 		fyneApp:   fa,
 		store:     st,
 		vault:     vault,
-		provider:  prov,
+		providers: reg,
 		remoteMgr: remote.NewManager(vault),
 	}
 	a.applyTheme()
 	a.openWindow("")
 	go a.syncAllProjectSessions()
+	go attachments.Prune(st.Data.Prefs.AttachmentMaxDays, st.Data.Prefs.AttachmentMaxMB)
 	return a
 }
 
@@ -108,19 +115,19 @@ func (a *App) syncAllProjectSessions() {
 		synced = true
 		totalAdded += a.store.MergeImportedChats(p.ID, imported)
 	}
-	if synced {
+	if totalAdded > 0 {
 		_ = a.store.Save()
 		a.mu.Lock()
 		wins := append([]*workspaceWindow(nil), a.windows...)
 		a.mu.Unlock()
 		fyne.Do(func() {
 			for _, ww := range wins {
-				if totalAdded > 0 {
-					ww.inspector.AppendLog(fmt.Sprintf("OK %d sessão(ões) do Claude Code/VS Code importada(s).", totalAdded))
-				}
-				ww.syncAllViews()
+				ww.inspector.AppendLog(fmt.Sprintf("OK %d sessão(ões) do Claude Code/VS Code importada(s).", totalAdded))
+				ww.renderSidebarOnly()
 			}
 		})
+	} else if synced {
+		_ = a.store.Save()
 	}
 }
 
@@ -201,21 +208,34 @@ func (a *App) openWindow(isolatedProjID string) {
 		OnOpenExternal: ww.openExternalEditor,
 		OnImportClaude: ww.syncProjectSessions,
 		OnRenameProj:   ww.promptRenameProject,
-		OnMoveProj:     ww.promptMoveProject,
-		OnRemoveProj:   ww.removeProject,
-		OnNewChat:      ww.createNewChat,
-		OnSelectChat:   ww.selectChat,
-		OnRenameChat:   ww.promptRenameChat,
-		OnDeleteChat:   ww.deleteChat,
+		OnMoveProj:            ww.promptMoveProject,
+		OnRemoveProj:          ww.removeProject,
+		OnNewChat:             ww.createNewChat,
+		OnNewChatWithProvider: ww.createNewChatWithProvider,
+		OnSelectChat:          ww.selectChat,
+		OnRenameChat:          ww.promptRenameChat,
+		OnDeleteChat:          ww.deleteChat,
 	})
 
 	ww.chat = chat.New(w, chat.Callbacks{
-		OnSend:         ww.sendPrompt,
-		OnStop:         ww.stopCurrentTurn,
-		OnOpenFile:     ww.openFileFromChat,
-		OnApproveTools: ww.approveToolsAndContinue,
+		OnSend:           ww.sendPrompt,
+		OnStop:           ww.stopCurrentTurn,
+		OnOpenFile:       ww.openFileFromChat,
+		OnApproveTools:   ww.approveToolsAndContinue,
+		OnSelectProvider: ww.selectChatProvider,
+		OnHandoff:        ww.handoffChatToProvider,
+		OnTogglePlaywright: func(enabled bool) {
+			a.store.Data.Prefs.PlaywrightEnabled = enabled
+			_ = a.store.Save()
+			state := "desativado"
+			if enabled {
+				state = "ativado (Playwright MCP)"
+			}
+			ww.inspector.AppendLog("OK controle do navegador " + state)
+		},
 	})
 	ww.chat.SetDefaultModel(a.store.Data.Prefs.DefaultModel)
+	ww.chat.SetPlaywrightEnabled(a.store.Data.Prefs.PlaywrightEnabled)
 
 	ww.buildLayout()
 
@@ -315,10 +335,7 @@ func (ww *workspaceWindow) buildLayout() {
 	ww.statusTxt.TextStyle = fyne.TextStyle{Bold: true}
 
 	settingsBtn := widget.NewButtonWithIcon("", uitheme.IconSettings, func() {
-		settings.Show(ww.win, ww.app.store, ww.app.vault, ww.app.provider, func() {
-			ww.app.applyTheme()
-			ww.chat.SetDefaultModel(ww.app.store.Data.Prefs.DefaultModel)
-		})
+		ww.openSettings("")
 	})
 	settingsBtn.Importance = widget.LowImportance
 
@@ -530,11 +547,45 @@ func (ww *workspaceWindow) refreshThemeAndStatus() {
 	ww.sidebar.RefreshTheme()
 	ww.chat.RefreshTheme()
 	ww.inspector.RefreshTheme()
-	ww.resetStatusBadge()
 	ww.syncAllViews()
 }
 
-func (ww *workspaceWindow) syncAllViews() {
+func (ww *workspaceWindow) activeProvider() agent.Provider {
+	_, ch := ww.activeContext()
+	id := agent.ProviderID(ww.app.store.Data.Prefs.DefaultProvider)
+	if ch != nil {
+		id = agent.ProviderID(ch.EffectiveProvider())
+	}
+	return ww.app.providers.Resolve(id)
+}
+
+func (ww *workspaceWindow) openSettings(focusProvider agent.ProviderID) {
+	settings.Show(ww.win, ww.app.store, ww.app.vault, ww.app.providers, focusProvider,
+		func() {
+			ww.app.applyTheme()
+		},
+		func() {
+			ww.refreshActiveProviderAndStatus()
+		},
+	)
+}
+
+func (ww *workspaceWindow) refreshActiveProviderAndStatus() {
+	_, ch := ww.activeContext()
+	if prov := ww.activeProvider(); prov != nil {
+		selModel := ww.app.store.Data.Prefs.ProviderPrefs(string(prov.ID())).DefaultModel
+		if ch != nil && ch.Model != "" {
+			selModel = ch.Model
+		}
+		ww.chat.SetActiveProvider(prov.Meta(), selModel)
+	}
+	ww.chat.SetPlaywrightEnabled(ww.app.store.Data.Prefs.PlaywrightEnabled)
+	ww.resetStatusBadge()
+}
+
+// renderSidebarOnly rebuilds only the sidebar tree without touching the chat timeline
+// or spawning git/filesystem refreshes — keeps expanding/collapsing folders instantaneous.
+func (ww *workspaceWindow) renderSidebarOnly() {
 	proj, ch := ww.activeContext()
 	activeProjID, activeChatID := "", ""
 	if proj != nil {
@@ -543,18 +594,39 @@ func (ww *workspaceWindow) syncAllViews() {
 	if ch != nil {
 		activeChatID = ch.ID
 	}
-
 	focusedID := ww.focusedProjectID()
 	if !ww.isDedicated && focusedID != "" {
 		ww.exitFocusBtn.Show()
 	} else {
 		ww.exitFocusBtn.Hide()
 	}
-
 	ww.sidebar.RenderTree(ww.app.store.Data.Groups, ww.app.store.Data.Projects, activeProjID, activeChatID, focusedID, ww.isDedicated)
+}
+
+func (ww *workspaceWindow) syncAllViews() {
+	proj, ch := ww.activeContext()
+	ww.renderSidebarOnly()
+
+	if prov := ww.activeProvider(); prov != nil {
+		selModel := ww.app.store.Data.Prefs.ProviderPrefs(string(prov.ID())).DefaultModel
+		if ch != nil && ch.Model != "" {
+			selModel = ch.Model
+		}
+		ww.chat.SetActiveProvider(prov.Meta(), selModel)
+	}
+
 	ww.chat.RenderChat(proj, ch)
+	ww.resetStatusBadge()
 	ww.updateSessionMetrics(ch)
-	ww.refreshWorkspaceAsync()
+
+	projID := ""
+	if proj != nil {
+		projID = proj.ID
+	}
+	if projID != ww.lastWorkspaceProjID || projID == "" {
+		ww.lastWorkspaceProjID = projID
+		ww.refreshWorkspaceAsync()
+	}
 }
 
 func (ww *workspaceWindow) updateSessionMetrics(ch *store.Chat) {
@@ -576,6 +648,7 @@ func (ww *workspaceWindow) updateSessionMetrics(ch *store.Chat) {
 }
 
 func (ww *workspaceWindow) refreshWorkspaceAsync() {
+	gen := ww.wsGen.Add(1)
 	proj, _ := ww.activeContext()
 	if proj == nil {
 		ww.projBadgeTxt.Text = "Sem projeto"
@@ -598,7 +671,13 @@ func (ww *workspaceWindow) refreshWorkspaceAsync() {
 			defer cancel()
 
 			if err := cli.Connect(ctx); err != nil {
+				if ww.wsGen.Load() != gen {
+					return
+				}
 				fyne.Do(func() {
+					if ww.wsGen.Load() != gen {
+						return
+					}
 					ww.projBadgeTxt.Text = fmt.Sprintf("SSH !  %s (desconectado)", p.Name)
 					ww.projBadgeTxt.Color = uitheme.Amber
 					ww.projBadgeTxt.Refresh()
@@ -612,8 +691,14 @@ func (ww *workspaceWindow) refreshWorkspaceAsync() {
 			branch := cli.GitBranch(ctx)
 			files, listErr := cli.ListFiles(ctx, 300)
 			diffLines, diffFiles := cli.GitDiff(ctx)
+			if ww.wsGen.Load() != gen {
+				return
+			}
 
 			fyne.Do(func() {
+				if ww.wsGen.Load() != gen {
+					return
+				}
 				if branch != "" {
 					ww.projBadgeTxt.Text = fmt.Sprintf("SSH ●  %s  •  %s", p.Name, branch)
 				} else {
@@ -637,8 +722,14 @@ func (ww *workspaceWindow) refreshWorkspaceAsync() {
 		branch := workspace.GitBranch(dir)
 		files := workspace.ListFiles(dir, 300)
 		diffLines, diffFiles := workspace.GitDiff(dir)
+		if ww.wsGen.Load() != gen {
+			return
+		}
 
 		fyne.Do(func() {
+			if ww.wsGen.Load() != gen {
+				return
+			}
 			if branch != "" {
 				ww.projBadgeTxt.Text = fmt.Sprintf("%s  •  %s", name, branch)
 			} else {
@@ -671,7 +762,7 @@ func (ww *workspaceWindow) promptAddGroup() {
 		}
 		ww.app.store.AddGroup(entry.Text)
 		_ = ww.app.store.Save()
-		ww.syncAllViews()
+		ww.renderSidebarOnly()
 	})
 }
 
@@ -693,7 +784,7 @@ func (ww *workspaceWindow) promptRenameGroup(groupID string) {
 		}
 		ww.app.store.RenameGroup(groupID, entry.Text)
 		_ = ww.app.store.Save()
-		ww.syncAllViews()
+		ww.renderSidebarOnly()
 	})
 }
 
@@ -704,14 +795,14 @@ func (ww *workspaceWindow) deleteGroup(groupID string) {
 		}
 		ww.app.store.DeleteGroup(groupID)
 		_ = ww.app.store.Save()
-		ww.syncAllViews()
+		ww.renderSidebarOnly()
 	}, ww.win)
 }
 
 func (ww *workspaceWindow) toggleGroup(groupID string) {
 	ww.app.store.ToggleGroup(groupID)
 	_ = ww.app.store.Save()
-	ww.syncAllViews()
+	ww.renderSidebarOnly()
 }
 
 func (ww *workspaceWindow) openFolderPicker(groupID string) {
@@ -817,7 +908,7 @@ func (ww *workspaceWindow) toggleProject(projID string) {
 	}
 	p.Expanded = !p.Expanded
 	_ = ww.app.store.Save()
-	ww.syncAllViews()
+	ww.renderSidebarOnly()
 }
 
 func (ww *workspaceWindow) focusProject(projID string) {
@@ -938,12 +1029,121 @@ func (ww *workspaceWindow) removeProject(projID string) {
 }
 
 func (ww *workspaceWindow) createNewChat(projID string) {
-	c := ww.app.store.NewChat(projID, "Novo chat")
+	ww.createNewChatWithProvider(projID, ww.app.store.Data.Prefs.DefaultProvider)
+}
+
+func (ww *workspaceWindow) createNewChatWithProvider(projID, providerID string) {
+	c := ww.app.store.NewChatWithProvider(projID, "Novo chat", providerID)
 	if ww.isDedicated && c != nil {
 		ww.localChatID = c.ID
 	}
 	_ = ww.app.store.Save()
 	ww.syncAllViews()
+	ww.warnIfProviderNotReady(agent.ProviderID(providerID))
+}
+
+func (ww *workspaceWindow) warnIfProviderNotReady(id agent.ProviderID) {
+	prov := ww.app.providers.Resolve(id)
+	if prov == nil {
+		return
+	}
+	go func() {
+		_, ok := prov.Available()
+		var auth agent.AuthKind
+		if ok {
+			auth = prov.AuthStatus()
+		}
+		if ok && auth != agent.AuthNone {
+			return
+		}
+		meta := prov.Meta()
+		reason := fmt.Sprintf("O CLI do %s ainda não está instalado neste PC.", meta.Name)
+		if ok {
+			reason = fmt.Sprintf("O %s está instalado, mas ainda não foi autenticado.", meta.Name)
+		}
+		fyne.Do(func() {
+			dialog.ShowConfirm(
+				"Configurar "+meta.Name,
+				reason+"\n\nDeseja abrir Configurações agora para instalar/conectar em 1 clique?",
+				func(yes bool) {
+					if yes {
+						ww.openSettings(meta.ID)
+					}
+				},
+				ww.win,
+			)
+		})
+	}()
+}
+
+func (ww *workspaceWindow) selectChatProvider(providerID agent.ProviderID) {
+	_, ch := ww.activeContext()
+	if ch == nil {
+		return
+	}
+	ch.Provider = string(providerID)
+	ch.SessionID = ""
+	ch.Model = ww.app.store.Data.Prefs.ProviderPrefs(string(providerID)).DefaultModel
+	_ = ww.app.store.Save()
+	ww.syncAllViews()
+	ww.warnIfProviderNotReady(providerID)
+}
+
+func (ww *workspaceWindow) handoffChatToProvider(targetID agent.ProviderID) {
+	proj, ch := ww.activeContext()
+	if proj == nil || ch == nil {
+		return
+	}
+	fromName := uitheme.ProviderDisplayName(ch.EffectiveProvider())
+	toName := uitheme.ProviderDisplayName(string(targetID))
+
+	dialog.ShowConfirm(
+		"Continuar em "+toName+"?",
+		fmt.Sprintf("Este chat já tem histórico com %s.\n\nDeseja criar um novo chat com %s levando um resumo do contexto atual?", fromName, toName),
+		func(ok bool) {
+			if !ok {
+				ww.syncAllViews()
+				return
+			}
+			summary := buildHandoffSummary(fromName, ch)
+			newTitle := fmt.Sprintf("%s (via %s)", ch.Title, uitheme.ProviderShortBadge(ch.EffectiveProvider()))
+			nc := ww.app.store.NewChatWithProvider(proj.ID, newTitle, string(targetID))
+			if ww.isDedicated && nc != nil {
+				ww.localChatID = nc.ID
+			}
+			_ = ww.app.store.Save()
+			ww.syncAllViews()
+			ww.chat.SetPromptText(summary)
+			ww.inspector.AppendLog(fmt.Sprintf("OK handoff preparado: %s -> %s", fromName, toName))
+			ww.warnIfProviderNotReady(targetID)
+		},
+		ww.win,
+	)
+}
+
+func buildHandoffSummary(fromName string, ch *store.Chat) string {
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("Continuando tarefa iniciada no %s (chat: %q).\nResumo das últimas mensagens:\n\n", fromName, ch.Title))
+	start := 0
+	if len(ch.Messages) > 6 {
+		start = len(ch.Messages) - 6
+	}
+	for _, m := range ch.Messages[start:] {
+		role := "Usuário"
+		if m.Role != "user" {
+			role = fromName
+		}
+		txt := strings.TrimSpace(m.Text)
+		if len(txt) > 600 {
+			txt = txt[:600] + "…"
+		}
+		if txt == "" {
+			continue
+		}
+		b.WriteString(fmt.Sprintf("**%s:** %s\n\n", role, txt))
+	}
+	b.WriteString("Com base nesse contexto, continue daqui: ")
+	return b.String()
 }
 
 func (ww *workspaceWindow) selectChat(projID, chatID string) {
@@ -972,7 +1172,7 @@ func (ww *workspaceWindow) promptRenameChat(projID, chatID string) {
 		}
 		ww.app.store.RenameChat(projID, chatID, entry.Text)
 		_ = ww.app.store.Save()
-		ww.syncAllViews()
+		ww.renderSidebarOnly()
 	})
 }
 
@@ -1139,7 +1339,10 @@ func (ww *workspaceWindow) approveToolsAndContinue(tools []string, always bool) 
 	}
 	ch.AllowedTools = store.MergeAllowedTools(ch.AllowedTools, tools)
 	if always {
-		ww.app.store.Data.Prefs.AllowedTools = store.MergeAllowedTools(ww.app.store.Data.Prefs.AllowedTools, tools)
+		provID := ch.EffectiveProvider()
+		pcfg := ww.app.store.Data.Prefs.ProviderPrefs(provID)
+		pcfg.AllowedTools = store.MergeAllowedTools(pcfg.AllowedTools, tools)
+		ww.app.store.Data.Prefs.SetProviderPrefs(provID, pcfg)
 	}
 	_ = ww.app.store.Save()
 
@@ -1210,11 +1413,34 @@ func (ww *workspaceWindow) sendPrompt(prompt, mode, model string, images []strin
 	ww.cancelTurn = cancel
 	ww.mu.Unlock()
 
-	allowedTools := store.MergeAllowedTools(ww.app.store.Data.Prefs.AllowedTools, ch.AllowedTools)
-	if proj.IsRemote() {
+	prov := ww.activeProvider()
+	if prov == nil {
+		return
+	}
+	provMeta := prov.Meta()
+
+	pwEnabled := ww.app.store.Data.Prefs.PlaywrightEnabled
+	pwHeadless := ww.app.store.Data.Prefs.PlaywrightHeadless
+
+	allowedTools := store.MergeAllowedTools(ww.app.store.Data.Prefs.ProviderPrefs(string(prov.ID())).AllowedTools, ch.AllowedTools)
+	if proj.IsRemote() && provMeta.SupportsAllowedTools {
 		allowedTools = store.MergeAllowedTools(allowedTools, mcpbridge.DefaultAllowedMCPTools(*proj.SSH, mode))
 	}
-	ww.inspector.AppendLog(fmt.Sprintf("$ claude -p %q (proj=%s, mode=%s, tools=%d, imgs=%d)", prompt, proj.Name, mode, len(allowedTools), len(images)))
+	if pwEnabled && provMeta.SupportsAllowedTools {
+		allowedTools = store.MergeAllowedTools(allowedTools, []string{"mcp__playwright__*"})
+	}
+	var extraDirs []string
+	if len(images) > 0 {
+		for _, imgPath := range images {
+			if d := filepath.Dir(imgPath); d != "" && d != "." {
+				extraDirs = append(extraDirs, d)
+			}
+		}
+		if provMeta.SupportsAllowedTools {
+			allowedTools = store.MergeAllowedTools(allowedTools, []string{"Read"})
+		}
+	}
+	ww.inspector.AppendLog(fmt.Sprintf("$ %s %q (proj=%s, mode=%s, tools=%d, imgs=%d, browser=%v)", prov.ID(), prompt, proj.Name, mode, len(allowedTools), len(images), pwEnabled))
 
 	go func() {
 		defer func() {
@@ -1225,16 +1451,21 @@ func (ww *workspaceWindow) sendPrompt(prompt, mode, model string, images []strin
 		}()
 
 		sendOpts := agent.SendOptions{
-			WorkDir:      proj.Path,
-			SessionID:    ch.SessionID,
-			Model:        model,
-			Mode:         mode,
-			AllowedTools: allowedTools,
+			WorkDir:            proj.Path,
+			SessionID:          ch.SessionID,
+			Model:              model,
+			Mode:               mode,
+			AllowedTools:       allowedTools,
+			ExtraDirs:          extraDirs,
+			PlaywrightEnabled:  pwEnabled,
+			PlaywrightHeadless: pwHeadless,
 		}
 
+		var mcpSrv *mcpbridge.Server
 		if proj.IsRemote() {
 			cli := ww.app.remoteMgr.Get(proj)
-			mcpSrv, mcpErr := mcpbridge.Start(cli)
+			var mcpErr error
+			mcpSrv, mcpErr = mcpbridge.Start(cli)
 			if mcpErr != nil {
 				errText := fmt.Sprintf("**Erro ao iniciar ponte MCP SSH/SFTP:**\n\n%s", mcpErr.Error())
 				ch.Messages = append(ch.Messages, store.Message{
@@ -1254,7 +1485,21 @@ func (ww *workspaceWindow) sendPrompt(prompt, mode, model string, images []strin
 			}
 			defer mcpSrv.Close()
 
-			cfgPath, cleanupCfg, cfgErr := mcpSrv.WriteTempConfig()
+			// Agent runs 100% locally (never chdir into a remote path).
+			sendOpts.WorkDir = ""
+			sendOpts.MCPServerName = mcpbridge.ServerName
+			sendOpts.MCPURL = mcpSrv.URL()
+			sendOpts.MCPToken = mcpSrv.Token()
+			sendOpts.AppendSystemPrompt = mcpbridge.BuildRemoteSystemPrompt(*proj.SSH)
+
+			loc := proj.DisplayLocation()
+			fyne.Do(func() {
+				ww.inspector.AppendLog(fmt.Sprintf("SSH ponte MCP local ativa para %s (%s)", prov.Name(), loc))
+			})
+		}
+
+		if mcpSrv != nil || pwEnabled {
+			cfgPath, cleanupCfg, cfgErr := mcpbridge.WriteCombinedConfig(mcpSrv, pwEnabled, pwHeadless)
 			if cfgErr != nil {
 				errText := fmt.Sprintf("**Erro ao gerar config MCP temporária:**\n\n%s", cfgErr.Error())
 				ch.Messages = append(ch.Messages, store.Message{
@@ -1273,21 +1518,17 @@ func (ww *workspaceWindow) sendPrompt(prompt, mode, model string, images []strin
 				return
 			}
 			defer cleanupCfg()
-
-			// Claude Code runs 100% locally (never chdir into a remote path).
-			sendOpts.WorkDir = ""
 			sendOpts.MCPConfigPath = cfgPath
-			sendOpts.AppendSystemPrompt = mcpbridge.BuildRemoteSystemPrompt(*proj.SSH)
-
-			loc := proj.DisplayLocation()
-			fyne.Do(func() {
-				ww.inspector.AppendLog(fmt.Sprintf("SSH ponte MCP local ativa (%s)", loc))
-			})
+			if pwEnabled {
+				fyne.Do(func() {
+					ww.inspector.AppendLog("MCP Playwright (navegador) ativo para este turno")
+				})
+			}
 		}
 
-		evCh, err := ww.app.provider.Send(ctx, cliPrompt, sendOpts)
+		evCh, err := prov.Send(ctx, cliPrompt, sendOpts)
 		if err != nil {
-			errText := fmt.Sprintf("**Erro ao executar %s:**\n\n%s", ww.app.provider.Name(), err.Error())
+			errText := fmt.Sprintf("**Erro ao executar %s:**\n\n%s", prov.Name(), err.Error())
 			ch.Messages = append(ch.Messages, store.Message{
 				ID:        fmt.Sprintf("a-%d", time.Now().UnixNano()),
 				Role:      "assistant",
@@ -1377,7 +1618,7 @@ func (ww *workspaceWindow) sendPrompt(prompt, mode, model string, images []strin
 					}
 				}
 			case agent.EventText:
-				if assistantMsg.Text != "" {
+				if !ev.IsDelta && assistantMsg.Text != "" {
 					assistantMsg.Text += "\n"
 				}
 				assistantMsg.Text += ev.Text
@@ -1428,42 +1669,55 @@ func (ww *workspaceWindow) sendPrompt(prompt, mode, model string, images []strin
 		}
 
 		fyne.Do(func() {
-			ww.chat.UpdateLiveFileLinks(assistantMsg.Text, assistantMsg.ToolCalls)
-			if len(pendingDenials) > 0 {
-				ww.chat.ShowPermissionPrompt(pendingDenials)
-				ww.inspector.AppendLog(fmt.Sprintf("PERM autorização solicitada: %s", strings.Join(denialOrder, ", ")))
-			}
 			ww.chat.SetStreaming(false)
+			curProj, curChat := ww.activeContext()
+			if curChat != nil && curChat.ID == ch.ID {
+				ww.chat.RenderChat(curProj, curChat)
+				if len(pendingDenials) > 0 {
+					ww.chat.ShowPermissionPrompt(pendingDenials)
+					ww.inspector.AppendLog(fmt.Sprintf("PERM autorização solicitada: %s", strings.Join(denialOrder, ", ")))
+				}
+			}
 			ww.resetStatusBadge()
-			ww.updateSessionMetrics(ch)
+			ww.updateSessionMetrics(curChat)
 			ww.refreshWorkspaceAsync()
 		})
 	}()
 }
 
 func (ww *workspaceWindow) resetStatusBadge() {
+	gen := ww.statusGen.Add(1)
+	prov := ww.activeProvider()
+	if prov == nil {
+		return
+	}
+	name := prov.Name()
+	provID := string(prov.ID())
 	go func() {
-		_, ok := ww.app.provider.Available()
-		var auth claudecode.AuthKind
+		_, ok := prov.Available()
+		var auth agent.AuthKind
 		if ok {
-			auth = ww.app.provider.AuthStatus()
+			auth = prov.AuthStatus()
+		}
+		if ww.statusGen.Load() != gen {
+			return
 		}
 		fyne.Do(func() {
-			if ww.isStreaming() {
+			if ww.statusGen.Load() != gen || ww.isStreaming() {
 				return
 			}
 			if !ok {
-				ww.statusTxt.Text = "● Claude Code (CLI ausente)"
+				ww.statusTxt.Text = fmt.Sprintf("● %s (CLI ausente)", name)
 				ww.statusTxt.Color = uitheme.Amber
 				ww.statusTxt.Refresh()
 				return
 			}
 			switch auth {
-			case claudecode.AuthAccount, claudecode.AuthAPIKey:
-				ww.statusTxt.Text = "● Claude Code"
-				ww.statusTxt.Color = uitheme.Green
+			case agent.AuthAccount, agent.AuthAPIKey:
+				ww.statusTxt.Text = "● " + name
+				ww.statusTxt.Color = uitheme.ProviderColor(provID)
 			default:
-				ww.statusTxt.Text = "● Claude Code (Não autenticado)"
+				ww.statusTxt.Text = fmt.Sprintf("● %s (Não autenticado)", name)
 				ww.statusTxt.Color = uitheme.Amber
 			}
 			ww.statusTxt.Refresh()

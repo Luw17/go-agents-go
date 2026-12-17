@@ -70,6 +70,11 @@ func (s *Server) URL() string {
 	return s.url
 }
 
+// Token returns the ephemeral Bearer token required by this MCP server.
+func (s *Server) Token() string {
+	return s.token
+}
+
 // Close shuts down the local MCP HTTP server cleanly.
 func (s *Server) Close() {
 	if s == nil || s.httpSrv == nil {
@@ -82,16 +87,35 @@ func (s *Server) Close() {
 
 // WriteTempConfig writes a temporary 0600 JSON file suitable for `claude --mcp-config <path>`.
 func (s *Server) WriteTempConfig() (string, func(), error) {
-	cfg := map[string]any{
-		"mcpServers": map[string]any{
-			ServerName: map[string]any{
-				"type": "http",
-				"url":  s.url,
-				"headers": map[string]string{
-					"Authorization": "Bearer " + s.token,
-				},
+	return WriteCombinedConfig(s, false, false)
+}
+
+// WriteCombinedConfig writes a temporary 0600 MCP JSON config suitable for `claude --mcp-config <path>`,
+// combining the embedded SSH/SFTP server (if non-nil) and/or @playwright/mcp (if enabled).
+func WriteCombinedConfig(sshSrv *Server, playwrightEnabled, playwrightHeadless bool) (string, func(), error) {
+	servers := make(map[string]any)
+	if sshSrv != nil {
+		servers[ServerName] = map[string]any{
+			"type": "http",
+			"url":  sshSrv.url,
+			"headers": map[string]string{
+				"Authorization": "Bearer " + sshSrv.token,
 			},
-		},
+		}
+	}
+	if playwrightEnabled {
+		pwArgs := []string{"-y", "@playwright/mcp@latest"}
+		if playwrightHeadless {
+			pwArgs = append(pwArgs, "--headless")
+		}
+		servers["playwright"] = map[string]any{
+			"type":    "stdio",
+			"command": "npx",
+			"args":    pwArgs,
+		}
+	}
+	cfg := map[string]any{
+		"mcpServers": servers,
 	}
 	raw, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {

@@ -4,7 +4,10 @@ import (
 	"log"
 	"os"
 
+	"go-agents-go/internal/agent"
 	"go-agents-go/internal/agent/claudecode"
+	"go-agents-go/internal/agent/codex"
+	"go-agents-go/internal/agent/gemini"
 	"go-agents-go/internal/secrets"
 	"go-agents-go/internal/store"
 	"go-agents-go/internal/ui"
@@ -18,7 +21,14 @@ func main() {
 	}
 
 	vault := secrets.New()
-	provider := claudecode.New(st.Data.Prefs.ClaudeBinary, vault)
-	application := ui.New(st, vault, provider)
+	prefs := &st.Data.Prefs
+
+	reg := agent.NewRegistry(
+		claudecode.New(prefs.ProviderPrefs(string(agent.ProviderClaude)).BinaryPath, vault),
+		codex.New(prefs.ProviderPrefs(string(agent.ProviderCodex)).BinaryPath, vault),
+		gemini.New(prefs.ProviderPrefs(string(agent.ProviderGemini)).BinaryPath, vault),
+	)
+
+	application := ui.New(st, vault, reg)
 	application.Run()
 }
